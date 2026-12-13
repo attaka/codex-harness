@@ -4,7 +4,9 @@ Updated: 2026-12-13 (JST)
 
 ## Status
 - Phase 1/2: complete. 42/42 harness tests pass; real scratch E2E passed (review → regression → commit).
-- Harness git: initialized; baseline commit includes source, tests, configs, SKILL/README, audit, baseline, and this progress file. `.gitignore` excludes logs/runs/cache/credentials.
+- Harness git: initialized; baseline commit `2b353ad5730b6edac8efc04b996792aa68bbd8d3` includes source, tests, configs, SKILL/README, audit, baseline, and this progress file. `.gitignore` excludes logs/runs/cache/credentials.
+- Baseline verification after commit: 42/42 OK (45.642s), py_compile OK, working tree clean.
+- P0/P1 check: artifact identity, cumulative budget, and stop-control P0/P1 items are fixed/verified by the suite; no P0/P1 blocker found. P2 residuals documented in `PHASE1_AUDIT.md`.
 - Phase 6 issue selected: **#219** (`[Bug] 成・不成だけが違う二つの1手詰を余詰と分類する（T18）`). Not assigned, no open PR/head branch found; reproduction commit `3f343c5a015601eeaf29fe5442740134a56a079b`. Prefer low-impact check/evaluation bug; no proof-contract change expected.
 - Harness run: pending/see below.
 
