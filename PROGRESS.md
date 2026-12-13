@@ -9,6 +9,7 @@ Updated: 2026-12-13 (JST)
 - P0/P1 check: artifact identity, cumulative budget, and stop-control P0/P1 items are fixed/verified by the suite; no P0/P1 blocker found. P2 residuals documented in `PHASE1_AUDIT.md`.
 - Phase 6 issue selected: **#219** (`[Bug] 成・不成だけが違う二つの1手詰を余詰と分類する（T18）`). Not assigned, no open PR/head branch found; reproduction commit `3f343c5a015601eeaf29fe5442740134a56a079b`. Prefer low-impact check/evaluation bug; no proof-contract change expected.
 - Harness run: pending/see below.
+- Phase 6 run started: harness background session `proc_05a7ae6bb085`, log `/Users/ataka/.hermes/cache/scratch/phase6/run219.log`, profile `/Users/ataka/.hermes/cache/scratch/phase6/profile-issue219.json`, task/acceptance in the same directory. Model resolved by the harness: `gpt-6.2-sol` (current settings; no change).
 
 ## Active run
 - Run dir: (fill from harness output)
