@@ -1,0 +1,37 @@
+# Codex Harness / rust-tsume Phase 6 progress
+
+Updated: 2026-12-13 (JST)
+
+## Status
+- Phase 1/2: complete. 42/42 harness tests pass; real scratch E2E passed (review → regression → commit).
+- Harness git: initialized; baseline commit includes source, tests, configs, SKILL/README, audit, baseline, and this progress file. `.gitignore` excludes logs/runs/cache/credentials.
+- Phase 6 issue selected: **#219** (`[Bug] 成・不成だけが違う二つの1手詰を余詰と分類する（T18）`). Not assigned, no open PR/head branch found; reproduction commit `3f343c5a015601eeaf29fe5442740134a56a079b`. Prefer low-impact check/evaluation bug; no proof-contract change expected.
+- Harness run: pending/see below.
+
+## Active run
+- Run dir: (fill from harness output)
+- Branch/worktree: (fill)
+- Base SHA: (fill)
+- Codex thread: (fill)
+- Commit/PR: (fill)
+
+## Decisions / constraints
+- Model/provider/reasoning: current settings unchanged; no ID hardcoding, autofallback, API billing switch.
+- No merge, force push, main push, sandbox bypass, budget relaxation, test deletion/relaxation.
+- Draft PR only; do not merge.
+- If proof/contract regression, Unknown misclassification, or completeness regression appears: stop that fix and report; do not change definitions to pass tests.
+- If verification material is missing: report unverified, not success.
+- If model unavailable: record and stop that model-dependent step; continue unaffected work.
+
+## Resume procedure
+1. Read this file and the latest run `run.json` (structured), not raw logs.
+2. Check `git status`, harness run status, and whether the run is resumable.
+3. Continue only from the recorded phase/thread/worktree; do not repeat completed verification.
+4. Update this file after each checkpoint (status, decisions, remaining, paths).
+
+## Remaining
+- Phase 6: implement #219, fast gates, independent review, regression/full gates, Draft PR.
+- Phase 4: token analysis/optimization + before/after.
+- Phase 5: remaining anomaly tests (parallel contention, PR interruption, base race, real prompt-injection red-team).
+- Phase 3 residual: profile separation/fix-loop coverage if it affects Phase 6 QA.
+- Phase 7: full SKILL rewrite.

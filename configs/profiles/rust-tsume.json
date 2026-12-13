@@ -1,0 +1,57 @@
+{
+  "name": "rust-tsume",
+  "description": "Project profile for attaka/rust-tsume. Generic harness logic lives in ../../codex-harness; this file only pins project paths and checks.",
+  "repo": "/Users/ataka/rust-tsume/rust-tsume",
+  "runs_root": "~/codex-harness/runs",
+  "auth": {
+    "require_chatgpt": true,
+    "allow_api_billing_explicit": false
+  },
+  "model": {
+    "preferred": null,
+    "provider": "chatgpt",
+    "reasoning_effort": "high",
+    "require_visible": true,
+    "require_api_support": true
+  },
+  "run": {
+    "max_attempts": 3,
+    "attempt_timeout_seconds": 1800,
+    "max_total_seconds": 10800,
+    "max_total_tokens": null,
+    "max_input_tokens": null,
+    "max_cached_input_tokens": null,
+    "max_output_tokens": null,
+    "max_reasoning_tokens": null,
+    "max_rate_limit_retries": 3,
+    "review_retries": 1
+  },
+  "git": {
+    "base_branch": "main",
+    "branch_prefix": "codex-harness/",
+    "commit_message": "codex-harness: {task_slug}"
+  },
+  "tests": {
+    "cmd": ["cargo", "test", "--release"],
+    "timeout_seconds": 5400,
+    "optional": false,
+    "regression_cmd": [],
+    "perf_cmd": [],
+    "perf_blocks": false
+  },
+  "review": {
+    "enabled": true,
+    "model": null,
+    "provider": "chatgpt",
+    "reasoning_effort": "high",
+    "timeout_seconds": 1200,
+    "require_approve": true,
+    "blocking_severities": ["blocking"]
+  },
+  "pr": {
+    "enabled": true,
+    "draft": true,
+    "title": null,
+    "body_extra": "Project: rust-tsume"
+  }
+}

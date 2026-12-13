@@ -1,0 +1,58 @@
+{
+  "schema": "codex-harness/v1",
+  "repo": null,
+  "runs_root": "~/codex-harness/runs",
+  "codex_bin": "codex",
+  "auth": {
+    "require_chatgpt": true,
+    "allow_api_billing_explicit": false
+  },
+  "model": {
+    "preferred": null,
+    "provider": "chatgpt",
+    "reasoning_effort": "high",
+    "require_visible": true,
+    "require_api_support": true
+  },
+  "run": {
+    "max_attempts": 3,
+    "attempt_timeout_seconds": 1800,
+    "max_total_seconds": 7200,
+    "max_total_tokens": null,
+    "max_input_tokens": null,
+    "max_cached_input_tokens": null,
+    "max_output_tokens": null,
+    "max_reasoning_tokens": null,
+    "max_rate_limit_retries": 3,
+    "review_retries": 1
+  },
+  "git": {
+    "base_branch": "main",
+    "branch_prefix": "codex-harness/",
+    "commit_message": "codex-harness: {task_slug}"
+  },
+  "tests": {
+    "cmd": [],
+    "optional": true,
+    "regression_cmd": [],
+    "regression_timeout_seconds": 1800,
+    "perf_cmd": [],
+    "perf_timeout_seconds": 1800,
+    "perf_blocks": false
+  },
+  "review": {
+    "enabled": true,
+    "model": null,
+    "provider": "chatgpt",
+    "reasoning_effort": "high",
+    "timeout_seconds": 900,
+    "require_approve": true,
+    "blocking_severities": ["blocking"]
+  },
+  "pr": {
+    "enabled": false,
+    "draft": true,
+    "title": null,
+    "body_extra": ""
+  }
+}

@@ -1,0 +1,2517 @@
+#!/usr/bin/env python3
+"""
+codex-harness — generic, gated coding harness built on the OpenAI Codex CLI.
+
+Design constraints (see SKILL.md):
+  * ChatGPT login only by default; never switches to API billing automatically.
+  * Model IDs are never hardcoded: the model is resolved from `codex debug models`
+    unless the caller supplies an explicit ID, which is still validated.
+  * Codex self-report is never the success signal: exit code, JSON events, diff,
+    tests, and an independent review session are all checked.
+  * No merge, no force push, no sandbox bypass.
+  * Bounded retries; structured JSONL logs and a machine-readable summary.
+
+Requires Python 3.9+ and the Codex CLI 0.172+ (JSON event format used here).
+"""
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA = "codex-harness/v1"
+
+EXIT_OK = 0
+EXIT_GATE = 2
+EXIT_CANCELLED = 3
+EXIT_PREFLIGHT = 4
+EXIT_BUDGET = 5
+EXIT_PR = 6
+EXIT_INTERNAL = 7
+
+USAGE_KEYS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+)
+
+
+class HarnessError(Exception):
+    def __init__(self, reason, message="", exit_code=EXIT_GATE, details=None):
+        super().__init__(message or reason)
+        self.reason = reason
+        self.message = message or reason
+        self.exit_code = exit_code
+        self.details = details or {}
+
+
+class Cancelled(Exception):
+    pass
+
+
+def utcnow():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def tail(text, limit=4000):
+    if not text:
+        return ""
+    return text[-limit:]
+
+
+def one_line(text, limit=300):
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _killpg(proc, sig=signal.SIGTERM):
+    try:
+        os.killpg(os.getpgid(proc.pid), sig)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.send_signal(sig)
+        except Exception:
+            pass
+
+
+def run_capture(cmd, cwd=None, timeout=120, env=None):
+    """Run a command, kill its process group on timeout/cancellation.
+
+    Returns a dict: returncode, stdout, stderr, timed_out, duration, cmd.
+    """
+    start = time.time()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        return {
+            "returncode": 127,
+            "stdout": "",
+            "stderr": str(exc),
+            "timed_out": False,
+            "duration": 0.0,
+            "cmd": cmd,
+        }
+
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return {
+            "returncode": proc.returncode,
+            "stdout": out or "",
+            "stderr": err or "",
+            "timed_out": False,
+            "duration": time.time() - start,
+            "cmd": cmd,
+        }
+    except subprocess.TimeoutExpired:
+        _killpg(proc)
+        try:
+            out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            _killpg(proc, signal.SIGKILL)
+            out, err = proc.communicate()
+        return {
+            "returncode": -999,
+            "stdout": out or "",
+            "stderr": err or "",
+            "timed_out": True,
+            "duration": time.time() - start,
+            "cmd": cmd,
+        }
+    except Cancelled:
+        _killpg(proc)
+        raise
+
+
+def load_json(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def write_json(path, obj):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def deep_merge(base, override):
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+DEFAULT_CONFIG = {
+    "schema": SCHEMA,
+    "repo": None,
+    "runs_root": "~/codex-harness/runs",
+    "codex_bin": "codex",
+    "auth": {
+        "require_chatgpt": True,
+        "allow_api_billing_explicit": False,
+    },
+    "model": {
+        "preferred": None,
+        "require_visible": True,
+        "require_api_support": True,
+    },
+    "run": {
+        "max_attempts": 3,
+        "attempt_timeout_seconds": 1800,
+        "max_total_seconds": 7200,
+        "max_total_tokens": None,
+        "max_gate_retries": 2,
+        "review_retries": 1,
+    },
+    "git": {
+        "base_branch": "main",
+        "branch_prefix": "codex-harness/",
+        "commit_message": "codex-harness: {task_slug}",
+    },
+    "tests": {
+        "cmd": [],
+        "timeout_seconds": 1800,
+        "optional": False,
+        "regression_cmd": [],
+        "regression_timeout_seconds": 1800,
+        "perf_cmd": [],
+        "perf_timeout_seconds": 1800,
+        "perf_blocks": False,
+    },
+    "review": {
+        "enabled": True,
+        "model": None,
+        "timeout_seconds": 900,
+        "require_approve": True,
+        "blocking_severities": ["blocking"],
+    },
+    "pr": {
+        "enabled": False,
+        "draft": True,
+        "title": None,
+        "body_extra": "",
+    },
+}
+
+
+def load_config(path):
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise HarnessError("config_not_found", f"config not found: {path}", EXIT_PREFLIGHT)
+    try:
+        profile = load_json(path)
+    except json.JSONDecodeError as exc:
+        raise HarnessError("invalid_config", f"invalid JSON in {path}: {exc}", EXIT_PREFLIGHT)
+    if not isinstance(profile, dict):
+        raise HarnessError("invalid_config", f"config must be a JSON object: {path}", EXIT_PREFLIGHT)
+    cfg = deep_merge(DEFAULT_CONFIG, profile)
+    cfg["_profile_path"] = str(path)
+    cfg["_profile_dir"] = str(path.parent)
+    validate_config(cfg)
+    return cfg
+
+
+def validate_config(cfg):
+    errors = []
+    run = cfg["run"]
+    if not isinstance(run.get("max_attempts"), int) or run["max_attempts"] < 1:
+        errors.append("run.max_attempts must be an integer >= 1")
+    if not isinstance(run.get("max_gate_retries"), int) or run["max_gate_retries"] < 0:
+        errors.append("run.max_gate_retries must be an integer >= 0")
+    for key in ("attempt_timeout_seconds", "max_total_seconds", "review_retries"):
+        if not isinstance(run.get(key), (int, float)) or run[key] < 0:
+            errors.append(f"run.{key} must be a number >= 0")
+    for key in ("attempt_timeout_seconds", "max_total_seconds"):
+        if run.get(key, 0) <= 0:
+            errors.append(f"run.{key} must be > 0")
+    if run.get("max_total_tokens") is not None and run["max_total_tokens"] <= 0:
+        errors.append("run.max_total_tokens must be > 0 or null")
+
+    tests = cfg["tests"]
+    if not isinstance(tests.get("cmd"), (list, str)):
+        errors.append("tests.cmd must be a list or string")
+    if not tests.get("cmd") and tests.get("optional") is not True:
+        errors.append("tests.cmd is empty; set tests.optional=true to skip tests")
+    if not isinstance(tests.get("perf_blocks"), bool):
+        errors.append("tests.perf_blocks must be a bool")
+
+    review = cfg["review"]
+    if not isinstance(review.get("enabled"), bool):
+        errors.append("review.enabled must be a bool")
+    if not isinstance(review.get("require_approve"), bool):
+        errors.append("review.require_approve must be a bool")
+    if not isinstance(review.get("blocking_severities"), list):
+        errors.append("review.blocking_severities must be a list")
+
+    pr = cfg["pr"]
+    if not isinstance(pr.get("enabled"), bool):
+        errors.append("pr.enabled must be a bool")
+    if not isinstance(pr.get("draft"), bool):
+        errors.append("pr.draft must be a bool")
+
+    auth = cfg["auth"]
+    if not isinstance(auth.get("require_chatgpt"), bool):
+        errors.append("auth.require_chatgpt must be a bool")
+    if not isinstance(auth.get("allow_api_billing_explicit"), bool):
+        errors.append("auth.allow_api_billing_explicit must be a bool")
+
+    if errors:
+        raise HarnessError("invalid_config", "; ".join(errors), EXIT_PREFLIGHT)
+
+
+def slugify(text, limit=60):
+    text = re.sub(r"[^A-Za-z0-9._/-]+", "-", text or "").strip("-")
+    text = re.sub(r"/+", "-", text)
+    return (text or "task")[:limit]
+
+
+def read_task_input(file_path, text, flag_name, required=True):
+    if file_path and text:
+        raise HarnessError("invalid_config", f"pass either {flag_name} or --acceptance-text, not both", EXIT_PREFLIGHT)
+    if file_path:
+        p = Path(file_path).expanduser()
+        if not p.is_file():
+            raise HarnessError("task_not_found", f"task file not found: {p}", EXIT_PREFLIGHT)
+        return p.read_text(encoding="utf-8")
+    if text is not None:
+        return text
+    if not required:
+        return ""
+    raise HarnessError("task_missing", f"missing {flag_name} or task text", EXIT_PREFLIGHT)
+
+
+def parse_json_text(text):
+    if not text:
+        return None
+    candidate = text.strip()
+    if candidate.startswith("```"):
+        candidate = re.sub(r"^```[a-zA-Z]*\n?", "", candidate)
+        candidate = re.sub(r"\n?```$", "", candidate)
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        pass
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(candidate[start : end + 1])
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def parse_codex_events(path):
+    events = []
+    malformed = 0
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                malformed += 1
+    thread_id = None
+    usage = {key: 0 for key in USAGE_KEYS}
+    has_turn_completed = False
+    fatal_messages = []
+    for event in events:
+        etype = event.get("type")
+        if etype == "thread.started" and thread_id is None:
+            thread_id = event.get("thread_id")
+        elif etype == "turn.completed":
+            has_turn_completed = True
+            for key in USAGE_KEYS:
+                usage[key] += int((event.get("usage") or {}).get(key) or 0)
+        elif etype in ("error", "turn.failed"):
+            msg = event.get("message") or ""
+            if not msg and isinstance(event.get("error"), dict):
+                msg = event["error"].get("message") or ""
+            if msg:
+                fatal_messages.append(msg)
+    return {
+        "events": events,
+        "thread_id": thread_id,
+        "usage": usage,
+        "has_turn_completed": has_turn_completed,
+        "fatal_messages": fatal_messages,
+        "malformed": malformed,
+        "count": len(events),
+    }
+
+
+def classify_message(message):
+    low = (message or "").lower()
+    if "not supported" in low and "model" in low:
+        return "model_unsupported"
+    if "not logged in" in low or ("login" in low and "required" in low):
+        return "auth_required"
+    if (
+        "429" in (message or "")
+        or "rate limit" in low
+        or "quota" in low
+        or "capacity" in low
+    ):
+        return "rate_limited"
+    if "sandbox" in low or "permission" in low or "approval" in low:
+        return "sandbox_denied"
+    if "timeout" in low or "timed out" in low:
+        return "timeout"
+    return "unknown_error"
+
+
+def classify_execution(proc, parsed):
+    if proc.get("timed_out"):
+        return "timeout", "codex exec timed out", None
+    if proc.get("returncode") != 0 or parsed["fatal_messages"]:
+        message = parsed["fatal_messages"][-1] if parsed["fatal_messages"] else ""
+        if not message:
+            message = tail(proc.get("stderr"), 1000)
+        reason = classify_message(message)
+        return reason, message, None
+    if not parsed["thread_id"]:
+        return "missing_session", "codex did not report a thread id", None
+    if not parsed["has_turn_completed"]:
+        return "incomplete_turn", "codex did not emit turn.completed", None
+    return "ok", "", parsed["usage"]
+
+
+def add_usage(total, usage):
+    for key in USAGE_KEYS:
+        total[key] = int(total.get(key) or 0) + int((usage or {}).get(key) or 0)
+
+
+def usage_total(usage):
+    """Billable total: input includes cached input, output includes reasoning.
+
+    Codex reports cached_input_tokens as a subset of input_tokens and
+    reasoning_output_tokens as a subset of output_tokens, so adding those
+    fields would double count. Keep the raw breakdown in usage_totals and use
+    this sum for budget checks.
+    """
+    return int((usage or {}).get("input_tokens") or 0) + int((usage or {}).get("output_tokens") or 0)
+
+
+def subtract_usage(base, delta):
+    return {
+        key: max(0, int((base or {}).get(key) or 0) - int((delta or {}).get(key) or 0))
+        for key in USAGE_KEYS
+    }
+
+
+def usage_delta(reported, baseline):
+    """Per-thread delta from a cumulative usage total (Codex resume semantics)."""
+    return subtract_usage(reported, baseline)
+
+
+class Logger:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fh = open(self.path, "a", encoding="utf-8")
+        os.chmod(self.path, 0o600)
+
+    def event(self, event, **fields):
+        record = {"ts": utcnow(), "event": event}
+        record.update(fields)
+        self.fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        self.fh.flush()
+
+    def close(self):
+        try:
+            self.fh.close()
+        except Exception:
+            pass
+
+
+def codex_version(codex_bin):
+    proc = run_capture([codex_bin, "--version"], timeout=30)
+    if proc["returncode"] != 0:
+        raise HarnessError("codex_missing", f"cannot run {codex_bin}: {proc['stderr'][:300]}", EXIT_PREFLIGHT)
+    match = re.search(r"(\d+\.\d+\.\d+)", proc["stdout"])
+    return match.group(1) if match else proc["stdout"].strip()
+
+
+def check_auth(cfg, codex_bin, logger=None):
+    proc = run_capture([codex_bin, "login", "status"], timeout=30)
+    text = (proc["stdout"] or "") + "\n" + (proc["stderr"] or "")
+    if "Logged in using ChatGPT" in text:
+        mode = "chatgpt"
+    elif "API key" in text or "OpenAI API" in text:
+        mode = "api_key"
+    else:
+        mode = "unknown"
+    if mode == "chatgpt":
+        if os.environ.get("OPENAI_API_KEY") and not cfg["auth"]["allow_api_billing_explicit"]:
+            raise HarnessError(
+                "api_key_env_present",
+                "OPENAI_API_KEY is set in the environment. The harness refuses to run rather than "
+                "risk an unintended API-billing switch. Unset it or explicitly opt in with "
+                "auth.allow_api_billing_explicit=true.",
+                EXIT_PREFLIGHT,
+                {"present": True},
+            )
+        return mode
+    if mode == "api_key" and cfg["auth"]["allow_api_billing_explicit"]:
+        if logger:
+            logger.event("auth.warning", mode=mode, note="explicit API billing opt-in")
+        return mode
+    raise HarnessError(
+        "auth_chatgpt_required",
+        "Codex is not signed in with ChatGPT. API billing is never auto-selected. "
+        "Run `codex login` (ChatGPT) or explicitly set "
+        "auth.allow_api_billing_explicit=true in the profile.",
+        EXIT_PREFLIGHT,
+        {"mode": mode, "output": one_line(text, 500)},
+    )
+
+
+def fetch_catalog(cfg, logger=None):
+    codex_bin = cfg["codex_bin"]
+    proc = run_capture([codex_bin, "debug", "models"], timeout=60)
+    if proc["returncode"] != 0:
+        raise HarnessError(
+            "model_catalog_unavailable",
+            f"`codex debug models` failed: {tail(proc['stderr'], 500)}",
+            EXIT_PREFLIGHT,
+        )
+    try:
+        data = json.loads(proc["stdout"])
+    except json.JSONDecodeError as exc:
+        raise HarnessError("model_catalog_unavailable", f"catalog is not JSON: {exc}", EXIT_PREFLIGHT)
+    models = data.get("models")
+    if not isinstance(models, list) or not models:
+        raise HarnessError("model_catalog_unavailable", "catalog contains no models", EXIT_PREFLIGHT)
+    if logger:
+        logger.event("model.catalog", count=len(models))
+    return models
+
+
+def supported_efforts(model):
+    return [
+        item.get("effort")
+        for item in (model.get("supported_reasoning_levels") or [])
+        if isinstance(item, dict) and item.get("effort")
+    ]
+
+
+def supports_effort(model, effort):
+    return effort in supported_efforts(model)
+
+
+def choose_model(cfg, models, explicit=None, effort=None):
+    model_cfg = cfg["model"]
+    preferred = explicit or model_cfg.get("preferred")
+    visible_required = model_cfg.get("require_visible", True)
+    api_required = model_cfg.get("require_api_support", True)
+    effort = effort or model_cfg.get("reasoning_effort") or "high"
+
+    def usable(model):
+        if visible_required and model.get("visibility") != "list":
+            return False
+        if api_required and not model.get("supported_in_api"):
+            return False
+        return True
+
+    if preferred:
+        match = next((m for m in models if m.get("slug") == preferred), None)
+        if match is None:
+            raise HarnessError(
+                "model_not_in_catalog",
+                f"model {preferred!r} is not present in `codex debug models`; "
+                "refusing to guess a model ID",
+                EXIT_PREFLIGHT,
+                {"requested": preferred},
+            )
+        if not usable(match):
+            raise HarnessError(
+                "model_not_usable",
+                f"model {preferred!r} does not satisfy the visibility/API requirements",
+                EXIT_PREFLIGHT,
+                {"model": match.get("slug"), "visibility": match.get("visibility"),
+                 "supported_in_api": match.get("supported_in_api")},
+            )
+        if not supports_effort(match, effort):
+            raise HarnessError(
+                "reasoning_not_supported",
+                f"model {preferred!r} does not support reasoning effort {effort!r}; "
+                f"supported: {', '.join(supported_efforts(match)) or 'none'}",
+                EXIT_PREFLIGHT,
+                {"model": match.get("slug"), "requested": effort,
+                 "supported": supported_efforts(match)},
+            )
+        return match
+
+    candidates = [m for m in models if usable(m)]
+    coding = [m for m in candidates if "coding" in (m.get("description") or "").lower()]
+    pool = [m for m in (coding or candidates) if supports_effort(m, effort)]
+    if not pool:
+        raise HarnessError(
+            "reasoning_not_supported",
+            f"no visible, API-supported coding model supports reasoning effort {effort!r}; "
+            "refusing to silently downgrade",
+            EXIT_PREFLIGHT,
+            {"requested": effort,
+             "supported_by_visible_api_models": sorted({e for m in candidates for e in supported_efforts(m)})},
+        )
+    pool.sort(
+        key=lambda m: (
+            -int(m.get("context_window") or 0),
+            int(m.get("priority") or 0),
+            str(m.get("slug") or ""),
+        )
+    )
+    return pool[0]
+
+
+def build_impl_prompt(cfg, task, acceptance, worktree, base_branch, attempt, feedback, task_slug):
+    parts = [
+        "You are implementing a software task in an isolated Git worktree.",
+        f"Worktree: {worktree}",
+        f"Base branch: {base_branch}",
+        f"Attempt: {attempt}",
+        "",
+        "TASK",
+        task,
+        "",
+    ]
+    if acceptance:
+        parts.extend(["ACCEPTANCE CRITERIA", acceptance, ""])
+    if feedback:
+        parts.extend(["PREVIOUS ATTEMPT FEEDBACK", feedback, ""])
+    parts.extend(
+        [
+            "RULES",
+            "- Do not commit, push, open a PR, or modify the base branch.",
+            "- Do not use destructive git commands (reset --hard, clean -fd, force push).",
+            "- Make the smallest change that satisfies the task and the acceptance criteria.",
+            "- You may run tests or commands to check your work, but the harness verifies results independently.",
+            "- Leave all changes in the working tree. Uncommitted changes are fine.",
+            "- Do not call `gh pr create`, `git merge`, or `git push --force`.",
+            "",
+        ]
+    )
+    return "\n".join(parts)
+
+
+def build_review_prompt(cfg, task, acceptance, worktree, base_ref, test_summary, review_number):
+    parts = [
+        "You are an independent reviewer. You must not modify any files.",
+        f"Worktree: {worktree}",
+        f"Base: {base_ref}",
+        f"Review number: {review_number}",
+        "",
+        "The candidate changes are staged. Review `git diff --cached " + base_ref + "`",
+        "(and the surrounding code needed to judge it). Do not edit files.",
+        "",
+        "TASK",
+        task,
+        "",
+    ]
+    if acceptance:
+        parts.extend(["ACCEPTANCE CRITERIA", acceptance, ""])
+    parts.extend(
+        [
+            "TEST RESULTS",
+            test_summary,
+            "",
+            "Review for correctness against the acceptance criteria, security, edge cases,",
+            "and regressions. Return ONLY one JSON object matching the provided schema,",
+            "with no text before or after it:",
+            '{"verdict":"approve|reject","findings":[{"severity":"blocking|major|minor",'
+                        '"file":"path or empty","issue":"...","suggestion":"... or empty"}]}',
+            "",
+        ]
+    )
+    return "\n".join(parts)
+
+
+def review_schema():
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "verdict": {"type": "string", "enum": ["approve", "reject"]},
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "severity": {"type": "string", "enum": ["blocking", "major", "minor"]},
+                        "file": {"type": "string"},
+                        "issue": {"type": "string"},
+                        "suggestion": {"type": "string"},
+                    },
+                    "required": ["severity", "file", "issue", "suggestion"],
+                },
+            },
+        },
+        "required": ["verdict", "findings"],
+    }
+
+
+def format_findings(findings):
+    if not findings:
+        return "- (none)"
+    lines = []
+    for finding in findings:
+        severity = finding.get("severity", "major")
+        file = finding.get("file")
+        location = f" ({file})" if file else ""
+        lines.append(f"- [{severity}]{location} {finding.get('issue', '')}")
+        if finding.get("suggestion"):
+            lines.append(f"  suggestion: {finding['suggestion']}")
+    return "\n".join(lines)
+
+
+class Runner:
+    def __init__(
+        self,
+        cfg,
+        profile_path,
+        task_id,
+        task,
+        acceptance,
+        run_dir,
+        task_text_override=None,
+        task_source=None,
+    ):
+        self.cfg = cfg
+        self.profile_path = str(profile_path)
+        self.task_id = task_id or slugify(task[:80])
+        self.task = task
+        self.acceptance = acceptance
+        self.task_source = task_source
+        self.run_dir = Path(run_dir)
+        self.run_id = self.run_dir.name
+        self.logger = None
+        self.codex_bin = cfg["codex_bin"]
+        self.repo = None
+        self.base_branch = cfg["git"]["base_branch"]
+        self.base_sha = None
+        self.worktree = None
+        self.branch = None
+        self.model = None
+        self.review_model = None
+        self.auth_mode = None
+        self.version = None
+        self.started_wall = time.time()
+        self.started_utc = utcnow()
+        self.attempts = []
+        self.thread_ids = []
+        self.impl_thread_ids = []
+        self.review_thread_ids = []
+        self.usage_totals = {key: 0 for key in USAGE_KEYS}
+        self.status = None
+        self.reason = None
+        self._approved = False
+        self.details = {}
+        self.pr = {"status": "not_attempted"}
+        self.test_summary = "not run"
+        self.review_summary = "not run"
+        self.commit_sha = None
+        self.phase = None
+        self.staged_signature = None
+        self.thread_baselines = {}
+        self.task_slug = slugify(self.task_id)
+        self.task_text_override = task_text_override
+        self.prompt_dir = self.run_dir / "prompts"
+        self.prompt_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.run_dir, 0o700)
+        os.chmod(self.prompt_dir, 0o700)
+        self.review_schema_path = self.run_dir / "review-schema.json"
+        write_json(self.review_schema_path, review_schema())
+
+    # ---------- setup ----------
+
+    def open_log(self):
+        self.logger = Logger(self.run_dir / "events.jsonl")
+        self.logger.event(
+            "run.started",
+            run_id=self.run_id,
+            profile=self.profile_path,
+            task_id=self.task_id,
+            repo=self.cfg.get("_repo"),
+            model_preferred=self.cfg["model"].get("preferred"),
+            max_attempts=self.cfg["run"]["max_attempts"],
+            task_chars=len(self.task),
+            acceptance_chars=len(self.acceptance or ""),
+            task_source=self.task_source,
+        )
+
+    def preflight(self):
+        cfg = self.cfg
+        self.version = codex_version(self.codex_bin)
+        self.auth_mode = check_auth(cfg, self.codex_bin, self.logger)
+        models = fetch_catalog(cfg, self.logger)
+        impl_effort = cfg["model"].get("reasoning_effort") or "high"
+        review_effort = cfg["review"].get("reasoning_effort") or impl_effort
+        self.reasoning_effort = impl_effort
+        self.review_reasoning_effort = review_effort
+        self.provider = cfg["model"].get("provider") or "chatgpt"
+        self.review_provider = cfg["review"].get("provider") or self.provider
+        self.model = choose_model(cfg, models, effort=impl_effort)
+        review_preferred = cfg["review"].get("model")
+        if review_preferred and review_preferred != self.model.get("slug"):
+            self.review_model = choose_model(
+                cfg, models, explicit=review_preferred, effort=review_effort
+            )
+        else:
+            self.review_model = choose_model(
+                cfg, models, explicit=self.model.get("slug"), effort=review_effort
+            )
+        self.review_model_slug = self.review_model.get("slug")
+        self.model_slug = self.model.get("slug")
+        self._check_provider(self.provider, self.auth_mode, cfg, "model")
+        self._check_provider(self.review_provider, self.auth_mode, cfg, "review")
+
+        repo_proc = run_capture(["git", "-C", cfg.get("_repo", "."), "rev-parse", "--show-toplevel"], timeout=30)
+        if repo_proc["returncode"] != 0:
+            raise HarnessError(
+                "not_a_git_repo",
+                f"not a Git repository: {cfg.get('_repo')}",
+                EXIT_PREFLIGHT,
+                {"stderr": tail(repo_proc["stderr"], 500)},
+            )
+        self.repo = Path(repo_proc["stdout"].strip()).resolve()
+
+        runs_root = Path(cfg["runs_root"]).expanduser().resolve()
+        try:
+            runs_root.relative_to(self.repo)
+        except ValueError:
+            pass
+        else:
+            raise HarnessError(
+                "runs_root_inside_repo",
+                f"runs_root {runs_root} is inside the repository {self.repo}; "
+                "use a runs root outside the repo so run artifacts cannot pollute git status",
+                EXIT_PREFLIGHT,
+                {"repo": str(self.repo), "runs_root": str(runs_root)},
+            )
+
+        base_proc = run_capture(["git", "-C", str(self.repo), "rev-parse", "--verify", f"{self.base_branch}^{{commit}}"], timeout=30)
+        if base_proc["returncode"] != 0:
+            raise HarnessError(
+                "base_branch_not_found",
+                f"base branch not found: {self.base_branch}",
+                EXIT_PREFLIGHT,
+                {"stderr": tail(base_proc["stderr"], 500)},
+            )
+        self.base_sha = base_proc["stdout"].strip()
+
+        if cfg["pr"]["enabled"]:
+            if not shutil.which("gh"):
+                raise HarnessError("gh_missing", "pr.enabled=true but `gh` was not found in PATH", EXIT_PREFLIGHT)
+            gh_auth = run_capture(["gh", "auth", "status"], timeout=30)
+            if gh_auth["returncode"] != 0:
+                raise HarnessError("gh_auth_required", "`gh auth status` failed; run `gh auth login`", EXIT_PREFLIGHT)
+
+        self.logger.event(
+            "preflight.ok",
+            codex_version=self.version,
+            auth_mode=self.auth_mode,
+            model=self.model.get("slug"),
+            model_description=self.model.get("description"),
+            context_window=self.model.get("context_window"),
+            review_model=self.review_model_slug,
+            repo=str(self.repo),
+            base_branch=self.base_branch,
+            base_sha=self.base_sha,
+            reasoning_effort=self.reasoning_effort,
+            review_reasoning_effort=self.review_reasoning_effort,
+            provider=self.provider,
+            review_provider=self.review_provider,
+        )
+
+    def _check_provider(self, provider, auth_mode, cfg, label):
+        if provider not in ("chatgpt", "openai"):
+            raise HarnessError(
+                "provider_unsupported",
+                f"{label} provider {provider!r} is not supported; use chatgpt or an explicitly opted-in openai API",
+                EXIT_PREFLIGHT,
+                {"provider": provider, "auth_mode": auth_mode},
+            )
+        if provider == "chatgpt" and auth_mode != "chatgpt":
+            raise HarnessError(
+                "provider_mismatch",
+                f"{label} provider=chatgpt but Codex auth is {auth_mode!r}",
+                EXIT_PREFLIGHT,
+                {"provider": provider, "auth_mode": auth_mode},
+            )
+        if provider == "openai":
+            if auth_mode != "api_key" or not cfg["auth"]["allow_api_billing_explicit"]:
+                raise HarnessError(
+                    "provider_mismatch",
+                    f"{label} provider=openai requires API-key auth with explicit billing opt-in",
+                    EXIT_PREFLIGHT,
+                    {"provider": provider, "auth_mode": auth_mode,
+                     "allow_api_billing_explicit": cfg["auth"]["allow_api_billing_explicit"]},
+                )
+
+    def prepare_worktree(self):
+        safe_run = re.sub(r"[^A-Za-z0-9._-]", "-", self.run_id)[:60] or "run"
+        branch = f"{self.cfg['git']['branch_prefix']}{self.task_slug}-{safe_run}"
+        worktree = self.run_dir / "worktree"
+        self.branch = branch
+        self.worktree = worktree
+        if worktree.exists():
+            raise HarnessError("worktree_exists", f"worktree path already exists: {worktree}", EXIT_PREFLIGHT)
+        proc = run_capture(
+            ["git", "-C", str(self.repo), "worktree", "add", "-b", branch, str(worktree), self.base_sha],
+            timeout=180,
+        )
+        if proc["returncode"] != 0:
+            raise HarnessError(
+                "worktree_create_failed",
+                f"git worktree add failed: {tail(proc['stderr'], 800)}",
+                EXIT_PREFLIGHT,
+            )
+        self.logger.event("worktree.created", path=str(worktree), branch=branch, base_sha=self.base_sha)
+
+    def validate_resume(self):
+        """Re-check auth/model/repo/base/worktree before resuming a saved session."""
+        self.auth_mode = check_auth(self.cfg, self.codex_bin, self.logger)
+        models = fetch_catalog(self.cfg, self.logger)
+        match = next((m for m in models if m.get("slug") == self.model_slug), None)
+        if match is None:
+            raise HarnessError(
+                "model_unavailable",
+                f"model {self.model_slug!r} is no longer present in `codex debug models`",
+                EXIT_PREFLIGHT,
+                {"model": self.model_slug},
+            )
+        if match.get("visibility") != "list" or not match.get("supported_in_api"):
+            raise HarnessError(
+                "model_unavailable",
+                f"model {self.model_slug!r} is no longer visible/API-supported",
+                EXIT_PREFLIGHT,
+                {"model": self.model_slug, "visibility": match.get("visibility"),
+                 "supported_in_api": match.get("supported_in_api")},
+            )
+        impl_effort = self.cfg["model"].get("reasoning_effort") or "high"
+        review_effort = self.cfg["review"].get("reasoning_effort") or impl_effort
+        if not supports_effort(match, impl_effort):
+            raise HarnessError(
+                "reasoning_not_supported",
+                f"model {self.model_slug!r} does not support reasoning effort {impl_effort!r}",
+                EXIT_PREFLIGHT,
+                {"model": self.model_slug, "requested": impl_effort,
+                 "supported": supported_efforts(match)},
+            )
+        review_match = match if self.review_model_slug == self.model_slug else next(
+            (m for m in models if m.get("slug") == self.review_model_slug), None
+        )
+        if review_match is None:
+            raise HarnessError(
+                "model_unavailable",
+                f"review model {self.review_model_slug!r} is no longer present",
+                EXIT_PREFLIGHT,
+                {"model": self.review_model_slug},
+            )
+        if not supports_effort(review_match, review_effort):
+            raise HarnessError(
+                "reasoning_not_supported",
+                f"review model {self.review_model_slug!r} does not support reasoning effort {review_effort!r}",
+                EXIT_PREFLIGHT,
+                {"model": self.review_model_slug, "requested": review_effort,
+                 "supported": supported_efforts(review_match)},
+            )
+        self._check_provider(
+            self.cfg["model"].get("provider") or "chatgpt",
+            self.auth_mode,
+            self.cfg,
+            "model",
+        )
+        self._check_provider(
+            self.cfg["review"].get("provider") or self.cfg["model"].get("provider") or "chatgpt",
+            self.auth_mode,
+            self.cfg,
+            "review",
+        )
+
+        repo = Path(self.repo).resolve()
+        top = run_capture(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], timeout=30)
+        if top["returncode"] != 0 or Path(top["stdout"].strip()).resolve() != repo:
+            raise HarnessError(
+                "resume_context_mismatch",
+                f"recorded repo {repo} is not a git worktree root",
+                EXIT_PREFLIGHT,
+                {"repo": str(repo), "toplevel": top["stdout"].strip()},
+            )
+        base = run_capture(["git", "-C", str(repo), "rev-parse", "--verify", f"{self.base_branch}^{{commit}}"], timeout=30)
+        if base["returncode"] != 0:
+            raise HarnessError(
+                "base_branch_not_found",
+                f"base branch not found: {self.base_branch}",
+                EXIT_PREFLIGHT,
+                {"stderr": tail(base["stderr"], 500)},
+            )
+        wt_common = run_capture(
+            ["git", "-C", str(self.worktree), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            timeout=30,
+        )
+        repo_common = run_capture(
+            ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            timeout=30,
+        )
+        if (
+            wt_common["returncode"] != 0
+            or repo_common["returncode"] != 0
+            or Path(wt_common["stdout"].strip()).resolve() != Path(repo_common["stdout"].strip()).resolve()
+        ):
+            raise HarnessError(
+                "resume_context_mismatch",
+                f"worktree {self.worktree} does not share the recorded repo's git dir",
+                EXIT_PREFLIGHT,
+                {
+                    "worktree": str(self.worktree),
+                    "worktree_common_dir": wt_common["stdout"].strip(),
+                    "repo_common_dir": repo_common["stdout"].strip(),
+                },
+            )
+        wt_branch = run_capture(["git", "-C", str(self.worktree), "rev-parse", "--abbrev-ref", "HEAD"], timeout=30)
+        if wt_branch["returncode"] != 0 or wt_branch["stdout"].strip() != self.branch:
+            raise HarnessError(
+                "resume_context_mismatch",
+                f"worktree HEAD branch {wt_branch['stdout'].strip()!r} != recorded branch {self.branch!r}",
+                EXIT_PREFLIGHT,
+                {"worktree": str(self.worktree), "branch": self.branch},
+            )
+        ancestor = run_capture(
+            ["git", "-C", str(self.worktree), "merge-base", "--is-ancestor", self.base_sha, "HEAD"],
+            timeout=30,
+        )
+        if ancestor["returncode"] != 0:
+            raise HarnessError(
+                "resume_context_mismatch",
+                f"base {self.base_sha} is not an ancestor of the worktree HEAD",
+                EXIT_PREFLIGHT,
+                {"worktree": str(self.worktree), "base_sha": self.base_sha},
+            )
+        head = run_capture(["git", "-C", str(self.worktree), "rev-parse", "HEAD"], timeout=30)
+        if head["returncode"] != 0:
+            raise HarnessError("resume_context_mismatch", "worktree HEAD is unresolved", EXIT_PREFLIGHT)
+
+    # ---------- codex ----------
+
+    def _run_codex(self, prompt, *, phase, attempt, session_id, sandbox, timeout, schema_path=None):
+        prompt_path = self.prompt_dir / f"{phase}-{attempt}{'-resume' if session_id else ''}.txt"
+        prompt_path.write_text(prompt, encoding="utf-8")
+        raw_path = self.run_dir / f"codex-{phase}-{attempt}{'-resume' if session_id else ''}.jsonl"
+        stderr_path = raw_path.with_suffix(".stderr")
+
+        cmd = [self.codex_bin, "exec"]
+        if session_id:
+            cmd.append("resume")
+        effort = self.reasoning_effort if phase == "impl" else self.review_reasoning_effort
+        cmd.extend(["--json", "--model", self.model_slug if phase == "impl" else self.review_model_slug, "--sandbox", sandbox])
+        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        if schema_path:
+            cmd.extend(["--output-schema", schema_path])
+        if session_id:
+            cmd.append(session_id)
+        cmd.append(prompt)
+
+        self.logger.event(
+            "codex.started",
+            phase=phase,
+            attempt=attempt,
+            mode="resume" if session_id else "new",
+            session_id=session_id,
+            model=self.model_slug if phase == "impl" else self.review_model_slug,
+            sandbox=sandbox,
+            reasoning_effort=effort,
+            timeout_seconds=timeout,
+            prompt_file=str(prompt_path),
+            raw_file=str(raw_path),
+        )
+        proc = run_capture(cmd, cwd=str(self.worktree), timeout=timeout)
+        raw_path.write_text(proc["stdout"], encoding="utf-8")
+        stderr_path.write_text(proc["stderr"], encoding="utf-8")
+        os.chmod(prompt_path, 0o600)
+        os.chmod(raw_path, 0o600)
+        os.chmod(stderr_path, 0o600)
+        parsed = parse_codex_events(raw_path)
+        thread_id = parsed["thread_id"] or session_id
+        if thread_id:
+            target = self.impl_thread_ids if phase == "impl" else self.review_thread_ids
+            if not target or target[-1] != thread_id:
+                target.append(thread_id)
+            if thread_id not in self.thread_ids:
+                self.thread_ids.append(thread_id)
+        status, message, usage = classify_execution(proc, parsed)
+        reported = usage or {key: 0 for key in USAGE_KEYS}
+        if any(int(reported.get(key) or 0) for key in USAGE_KEYS):
+            baseline = self.thread_baselines.get(thread_id, {key: 0 for key in USAGE_KEYS})
+            delta = usage_delta(reported, baseline)
+            add_usage(self.usage_totals, delta)
+            self.thread_baselines[thread_id] = reported
+        else:
+            delta = {key: 0 for key in USAGE_KEYS}
+        self.logger.event(
+            "codex.finished",
+            phase=phase,
+            attempt=attempt,
+            mode="resume" if session_id else "new",
+            session_id=thread_id,
+            returncode=proc["returncode"],
+            timed_out=proc.get("timed_out", False),
+            duration_seconds=round(proc["duration"], 3),
+            event_count=parsed["count"],
+            malformed_lines=parsed["malformed"],
+            status=status,
+            error=message,
+            usage=delta,
+            usage_reported=reported,
+        )
+        return {
+            "status": status,
+            "message": message,
+            "usage": delta,
+            "usage_reported": reported,
+            "thread_id": thread_id,
+            "returncode": proc["returncode"],
+            "timed_out": proc.get("timed_out", False),
+            "duration": proc["duration"],
+            "raw_file": str(raw_path),
+            "stderr_file": str(stderr_path),
+            "parsed": parsed,
+        }
+
+    # ---------- tests / review ----------
+
+    def _run_cmd(self, cmd, timeout, log_name, phase, attempt):
+        if isinstance(cmd, str):
+            argv = ["/bin/bash", "-lc", cmd]
+        else:
+            argv = [str(part) for part in cmd]
+        log_path = self.run_dir / log_name
+        self.logger.event("command.started", phase=phase, attempt=attempt, command=argv, log=str(log_path))
+        proc = run_capture(argv, cwd=str(self.worktree), timeout=timeout)
+        log_path.write_text(
+            f"$ {' '.join(argv)}\n\n--- stdout ---\n{proc['stdout']}\n--- stderr ---\n{proc['stderr']}\n"
+            f"--- result ---\nexit={proc['returncode']} timed_out={proc.get('timed_out', False)} "
+            f"duration={proc['duration']:.3f}s\n",
+            encoding="utf-8",
+        )
+        self.logger.event(
+            "command.finished",
+            phase=phase,
+            attempt=attempt,
+            returncode=proc["returncode"],
+            timed_out=proc.get("timed_out", False),
+            duration_seconds=round(proc["duration"], 3),
+            log=str(log_path),
+        )
+        return proc
+
+    def run_tests(self, attempt, timeout=None):
+        spec = self.cfg["tests"]
+        cmd = spec.get("cmd")
+        if not cmd or (isinstance(cmd, list) and not cmd):
+            if spec.get("optional"):
+                self.logger.event("tests.skipped", attempt=attempt, reason="optional/no command")
+                return {"ok": True, "skipped": True, "summary": "skipped (optional/no command)", "budget_limited": False}
+            raise HarnessError("tests_missing", "tests.cmd is empty; set tests.cmd or tests.optional=true", EXIT_PREFLIGHT)
+        spec_timeout = int(spec.get("timeout_seconds", 1800))
+        if timeout is None:
+            timeout = spec_timeout
+        proc = self._run_cmd(cmd, timeout, f"tests-attempt-{attempt}.log", "test", attempt)
+        ok = proc["returncode"] == 0 and not proc.get("timed_out")
+        budget_limited = bool(proc.get("timed_out")) and timeout < spec_timeout
+        summary = f"exit={proc['returncode']} duration={proc['duration']:.1f}s"
+        if proc.get("timed_out"):
+            summary += " (TIMEOUT)" + (" BUDGET" if budget_limited else "")
+        elif not ok:
+            summary += " (FAILED)"
+        else:
+            summary += " (PASSED)"
+        self.test_summary = summary
+        self.logger.event("tests.finished", attempt=attempt, ok=ok, summary=summary, budget_limited=budget_limited)
+        return {"ok": ok, "skipped": False, "proc": proc, "summary": summary, "budget_limited": budget_limited}
+
+    def run_regression(self, attempt, timeout=None):
+        spec = self.cfg["tests"]
+        cmd = spec.get("regression_cmd")
+        if not cmd:
+            return {"ok": True, "skipped": True, "summary": "skipped (no regression_cmd)", "budget_limited": False}
+        spec_timeout = int(spec.get("regression_timeout_seconds", 1800))
+        if timeout is None:
+            timeout = spec_timeout
+        proc = self._run_cmd(cmd, timeout, f"regression-attempt-{attempt}.log", "regression", attempt)
+        ok = proc["returncode"] == 0 and not proc.get("timed_out")
+        budget_limited = bool(proc.get("timed_out")) and timeout < spec_timeout
+        summary = f"exit={proc['returncode']} duration={proc['duration']:.1f}s"
+        summary += " (TIMEOUT)" if proc.get("timed_out") else (" (PASSED)" if ok else " (FAILED)")
+        if proc.get("timed_out") and budget_limited:
+            summary += " BUDGET"
+        self.logger.event("regression.finished", attempt=attempt, ok=ok, summary=summary, budget_limited=budget_limited)
+        return {"ok": ok, "skipped": False, "proc": proc, "summary": summary, "budget_limited": budget_limited}
+
+    def run_perf(self, attempt, timeout=None):
+        spec = self.cfg["tests"]
+        cmd = spec.get("perf_cmd")
+        if not cmd:
+            return {"ok": True, "skipped": True, "summary": "skipped (no perf_cmd)", "budget_limited": False}
+        spec_timeout = int(spec.get("perf_timeout_seconds", 1800))
+        if timeout is None:
+            timeout = spec_timeout
+        proc = self._run_cmd(cmd, timeout, f"perf-attempt-{attempt}.log", "perf", attempt)
+        ok = proc["returncode"] == 0 and not proc.get("timed_out")
+        budget_limited = bool(proc.get("timed_out")) and timeout < spec_timeout
+        summary = f"exit={proc['returncode']} duration={proc['duration']:.1f}s"
+        summary += " (TIMEOUT)" if proc.get("timed_out") else (" (OK)" if ok else " (NONZERO)")
+        if proc.get("timed_out") and budget_limited:
+            summary += " BUDGET"
+        self.logger.event("perf.finished", attempt=attempt, ok=ok, summary=summary, budget_limited=budget_limited)
+        return {"ok": ok, "skipped": False, "proc": proc, "summary": summary, "budget_limited": budget_limited}
+
+    def run_review(self, attempt, tests_summary, timeout=None, gate_round=1):
+        max_retries = int(self.cfg["run"].get("review_retries", 0))
+        spec_timeout = int(self.cfg["review"]["timeout_seconds"])
+        if timeout is None:
+            timeout = spec_timeout
+        suffix = f"-g{gate_round}" if gate_round > 1 else ""
+        last = None
+        for attempt_no in range(1, max_retries + 2):
+            prompt = build_review_prompt(
+                self.cfg,
+                self.task,
+                self.acceptance,
+                str(self.worktree),
+                self.base_sha,
+                tests_summary,
+                attempt_no,
+            )
+            prompt_path = self.prompt_dir / f"review-{attempt}{suffix}-{attempt_no}.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            os.chmod(prompt_path, 0o600)
+            self.logger.event("review.started", attempt=attempt, review_attempt=attempt_no, gate_round=gate_round, model=self.review_model_slug, reasoning_effort=self.review_reasoning_effort)
+            proc = run_capture(
+                [
+                    self.codex_bin,
+                    "exec",
+                    "--json",
+                    "--model",
+                    self.review_model_slug,
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    f'model_reasoning_effort="{self.review_reasoning_effort}"',
+                    "--output-schema",
+                    str(self.review_schema_path),
+                    prompt,
+                ],
+                cwd=str(self.worktree),
+                timeout=timeout,
+            )
+            raw_path = self.run_dir / f"codex-review-{attempt}{suffix}-{attempt_no}.jsonl"
+            raw_path.write_text(proc["stdout"], encoding="utf-8")
+            os.chmod(raw_path, 0o600)
+            parsed = parse_codex_events(raw_path)
+            thread_id = parsed["thread_id"]
+            if thread_id:
+                if not self.review_thread_ids or self.review_thread_ids[-1] != thread_id:
+                    self.review_thread_ids.append(thread_id)
+                if thread_id not in self.thread_ids:
+                    self.thread_ids.append(thread_id)
+            reported = parsed["usage"] or {key: 0 for key in USAGE_KEYS}
+            if any(int(reported.get(key) or 0) for key in USAGE_KEYS):
+                baseline = self.thread_baselines.get(thread_id, {key: 0 for key in USAGE_KEYS})
+                delta = usage_delta(reported, baseline)
+                add_usage(self.usage_totals, delta)
+                self.thread_baselines[thread_id] = reported
+            else:
+                delta = {key: 0 for key in USAGE_KEYS}
+
+            text = ""
+            for event in reversed(parsed["events"]):
+                if event.get("type") == "item.completed" and isinstance(event.get("item"), dict):
+                    item = event["item"]
+                    if item.get("type") == "agent_message" and item.get("text"):
+                        text = item["text"]
+                        break
+            verdict_obj = parse_json_text(text)
+            valid = (
+                isinstance(verdict_obj, dict)
+                and verdict_obj.get("verdict") in ("approve", "reject")
+                and isinstance(verdict_obj.get("findings"), list)
+                and proc["returncode"] == 0
+                and not proc.get("timed_out", False)
+                and parsed["has_turn_completed"]
+            )
+            last = {
+                "valid": valid,
+                "verdict": verdict_obj.get("verdict") if valid else None,
+                "findings": verdict_obj.get("findings") if valid else [],
+                "thread_id": thread_id,
+                "returncode": proc["returncode"],
+                "timed_out": proc.get("timed_out", False),
+                "budget_limited": bool(proc.get("timed_out")) and timeout < spec_timeout,
+                "duration": proc["duration"],
+                "raw_file": str(raw_path),
+                "message": "" if valid else "review output was not valid JSON matching the schema",
+            }
+            self.logger.event(
+                "review.finished",
+                attempt=attempt,
+                review_attempt=attempt_no,
+                gate_round=gate_round,
+                valid=valid,
+                verdict=last["verdict"],
+                findings=len(last["findings"]),
+                reasoning_effort=self.review_reasoning_effort,
+                duration_seconds=round(proc["duration"], 3),
+                session_id=thread_id,
+                raw_file=str(raw_path),
+                usage=delta,
+                usage_reported=reported,
+                budget_limited=last["budget_limited"],
+            )
+            if valid:
+                return last
+        return last
+
+    # ---------- git / finalize ----------
+
+    def stage_and_diff(self):
+        add = run_capture(["git", "-C", str(self.worktree), "add", "-A"], timeout=120)
+        if add["returncode"] != 0:
+            raise HarnessError("git_add_failed", f"git add -A failed: {tail(add['stderr'], 500)}", EXIT_GATE)
+        diff = run_capture(["git", "-C", str(self.worktree), "diff", "--cached", self.base_sha], timeout=120)
+        if diff["returncode"] != 0:
+            raise HarnessError("git_diff_failed", f"git diff failed: {tail(diff['stderr'], 500)}", EXIT_GATE)
+        stat = run_capture(["git", "-C", str(self.worktree), "diff", "--cached", "--stat", self.base_sha], timeout=120)
+        (self.run_dir / "diff.patch").write_text(diff["stdout"], encoding="utf-8")
+        os.chmod(self.run_dir / "diff.patch", 0o600)
+        signature = self.artifact_signature()
+        self.logger.event(
+            "diff.ready",
+            files=len(stat["stdout"].splitlines()),
+            bytes=len(diff["stdout"]),
+            stat=tail(stat["stdout"], 2000),
+            signature=signature,
+        )
+        return diff["stdout"], stat["stdout"], signature
+
+    def artifact_signature(self):
+        """Hash the exact staged tree and patch used by the next gate."""
+        tree = run_capture(["git", "-C", str(self.worktree), "write-tree"], timeout=30)
+        if tree["returncode"] != 0:
+            raise HarnessError("git_write_tree_failed", f"git write-tree failed: {tail(tree['stderr'], 500)}", EXIT_GATE)
+        diff_path = self.run_dir / "diff.patch"
+        diff = diff_path.read_text(encoding="utf-8") if diff_path.exists() else ""
+        return {
+            "tree": tree["stdout"].strip(),
+            "diff_sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest(),
+            "diff_bytes": len(diff),
+        }
+
+    def commit_changes(self):
+        message = self.cfg["git"]["commit_message"].format(task_slug=self.task_slug, run_id=self.run_id)
+        add = run_capture(["git", "-C", str(self.worktree), "add", "-A"], timeout=120)
+        if add["returncode"] != 0:
+            return None, f"git add failed: {tail(add['stderr'], 500)}"
+        vs_index = run_capture(["git", "-C", str(self.worktree), "diff", "--cached", "--quiet"], timeout=30)
+        vs_base = run_capture(["git", "-C", str(self.worktree), "diff", "--cached", "--quiet", self.base_sha], timeout=30)
+        if vs_base["returncode"] == 0:
+            return None, None
+        if vs_index["returncode"] == 0:
+            # Already committed (e.g. the agent committed).
+            return None, None
+        commit = run_capture(
+            [
+                "git",
+                "-C",
+                str(self.worktree),
+                "-c",
+                "user.name=codex-harness",
+                "-c",
+                "user.email=codex-harness@localhost",
+                "commit",
+                "-m",
+                message,
+            ],
+            timeout=120,
+        )
+        if commit["returncode"] != 0:
+            return None, f"git commit failed: {tail(commit['stderr'], 800)}"
+        self.logger.event("commit.created", message=message)
+        return commit["stdout"].strip(), None
+
+    def build_pr_body(self, attempts, review, tests_ok):
+        diff = run_capture(["git", "-C", str(self.worktree), "diff", "--cached", "--stat", self.base_sha], timeout=30)
+        lines = [
+            f"Generated by codex-harness run `{self.run_id}`.",
+            "",
+            f"- Model: {self.model.get('slug')}",
+            f"- Review model: {self.review_model_slug}",
+            f"- Implementation attempts: {attempts}",
+            f"- Tests: {'PASS' if tests_ok else 'FAIL'}",
+            f"- Review: {review}",
+            f"- Diff stat:",
+            "```",
+            tail(diff["stdout"], 2000) or "(none)",
+            "```",
+            "",
+            "This PR was generated autonomously. Human review is required;",
+            "the harness does not merge and does not force-push.",
+        ]
+        if self.cfg["pr"].get("body_extra"):
+            lines.extend(["", self.cfg["pr"]["body_extra"]])
+        return "\n".join(lines)
+
+    def create_pr(self, attempts, review, tests_ok):
+        pr_cfg = self.cfg["pr"]
+        result = {"status": "not_attempted"}
+        if not pr_cfg["enabled"]:
+            result = {"status": "skipped", "reason": "pr.enabled=false"}
+            self.logger.event("pr.skipped", reason="pr.enabled=false")
+            return result
+
+        local = run_capture(["git", "-C", str(self.repo), "rev-parse", self.branch], timeout=30)
+        if local["returncode"] != 0:
+            result = {"status": "failed", "stage": "local_head", "error": tail(local["stderr"], 1000)}
+            self.logger.event("pr.failed", stage="local_head", error=result["error"])
+            return result
+        local_sha = local["stdout"].strip()
+        remote = run_capture(["git", "-C", str(self.repo), "ls-remote", "origin", f"refs/heads/{self.branch}"], timeout=60)
+        if remote["returncode"] == 0 and remote["stdout"].strip():
+            remote_sha = remote["stdout"].split()[0]
+            if remote_sha != local_sha:
+                result = {
+                    "status": "failed",
+                    "stage": "remote_head_mismatch",
+                    "error": f"remote {self.branch} is at {remote_sha}, local at {local_sha}; refusing to push or create a PR",
+                }
+                self.logger.event("pr.failed", stage="remote_head_mismatch", error=result["error"])
+                return result
+
+        push = run_capture(["git", "-C", str(self.repo), "push", "-u", "origin", self.branch], timeout=300)
+        if push["returncode"] != 0:
+            result = {"status": "failed", "stage": "push", "error": tail(push["stderr"], 1000)}
+            self.logger.event("pr.failed", stage="push", error=result["error"])
+            return result
+        remote_after = run_capture(["git", "-C", str(self.repo), "ls-remote", "origin", f"refs/heads/{self.branch}"], timeout=60)
+        if remote_after["returncode"] != 0 or not remote_after["stdout"].strip() or remote_after["stdout"].split()[0] != local_sha:
+            result = {
+                "status": "failed",
+                "stage": "post_push_verify",
+                "error": "remote branch does not match the local commit after push",
+            }
+            self.logger.event("pr.failed", stage="post_push_verify", error=result["error"])
+            return result
+
+        title = pr_cfg.get("title") or f"codex-harness: {self.task_slug}"
+        body = self.build_pr_body(attempts, review, tests_ok)
+        cmd = ["gh", "pr", "create", "--base", self.base_branch, "--head", self.branch]
+        if pr_cfg.get("draft", True):
+            cmd.append("--draft")
+        cmd.extend(["--title", title, "--body", body])
+        created = run_capture(cmd, timeout=180)
+        if created["returncode"] != 0:
+            existing = run_capture(
+                ["gh", "pr", "list", "--head", self.branch, "--base", self.base_branch, "--state", "open", "--json", "url", "--jq", ".[0].url"],
+                timeout=60,
+            )
+            if existing["returncode"] == 0 and existing["stdout"].strip():
+                result = {"status": "existing", "url": existing["stdout"].strip().splitlines()[0]}
+                self.logger.event("pr.existing", url=result["url"])
+                return result
+            result = {"status": "failed", "stage": "create", "error": tail(created["stderr"], 1000)}
+            self.logger.event("pr.failed", stage="create", error=result["error"])
+            return result
+
+        url = ""
+        for line in created["stdout"].splitlines():
+            if line.startswith("https://"):
+                url = line.strip()
+                break
+        result = {"status": "created", "url": url, "draft": bool(pr_cfg.get("draft", True))}
+        self.logger.event("pr.created", url=url, draft=result["draft"])
+        return result
+
+    def publish_success(self):
+        # A stale base must not be published silently: if the base branch moved
+        # while the run was in flight, stop before commit/PR and let the operator
+        # re-run on the updated base (or rebase explicitly).
+        base_now = run_capture(
+            ["git", "-C", str(self.repo), "rev-parse", "--verify", f"{self.base_branch}^{{commit}}"],
+            timeout=30,
+        )
+        if base_now["returncode"] != 0:
+            self.status = "base_branch_unavailable"
+            self.reason = f"base branch {self.base_branch} is no longer resolvable"
+            return
+        current_base = base_now["stdout"].strip()
+        if current_base != self.base_sha:
+            self.status = "base_branch_advanced"
+            self.reason = (
+                f"base branch {self.base_branch} moved from {self.base_sha[:12]} to "
+                f"{current_base[:12]}; refusing to commit/publish on a stale base"
+            )
+            return
+        # Re-check the exact tree right before committing: anything changed after
+        # the last review must not be committed or shipped.
+        diff, stat, signature = self.stage_and_diff()
+        if not diff.strip():
+            self.status = "no_changes"
+            self.reason = "codex made no changes"
+            return
+        if self.staged_signature and signature != self.staged_signature:
+            self.status = "artifact_changed"
+            self.reason = "worktree changed after review; refusing to commit/publish"
+            return
+        commit_out, commit_err = self.commit_changes()
+        if commit_err:
+            self.status = "commit_failed"
+            self.reason = commit_err
+            return
+        head = run_capture(["git", "-C", str(self.worktree), "rev-parse", "HEAD"], timeout=30)
+        head_tree = run_capture(["git", "-C", str(self.worktree), "rev-parse", "HEAD^{tree}"], timeout=30)
+        if head["returncode"] != 0 or head_tree["returncode"] != 0:
+            self.status = "commit_failed"
+            self.reason = "could not resolve committed HEAD"
+            return
+        self.commit_sha = head["stdout"].strip()
+        if self.staged_signature and head_tree["stdout"].strip() != self.staged_signature["tree"]:
+            self.status = "commit_tree_mismatch"
+            self.reason = "commit tree does not match the reviewed tree"
+            return
+        self.phase = "commit"
+        self.save_state()
+        self.pr = self.create_pr(len(self.attempts), self.review_summary, True)
+        if self.pr.get("status") == "failed":
+            self.status = "pr_failed"
+            self.reason = f"PR step failed at {self.pr.get('stage')}"
+            self.phase = "commit"
+            self.save_state()
+        else:
+            self.phase = "pr"
+            self.save_state()
+            self.status = "success"
+            self.reason = None
+            self.save_state()
+
+    # ---------- main loop ----------
+
+    def check_artifact_stable(self, current, previous, label, gate_retries, max_gate_retries):
+        """Compare the post-gate signature with the pre-gate signature."""
+        if current == previous:
+            return True, gate_retries, None
+        gate_retries += 1
+        if gate_retries > max_gate_retries:
+            self.status = "artifact_changed"
+            self.reason = f"worktree changed {label} and still differs after {max_gate_retries} gate re-runs"
+            return False, gate_retries, None
+        return False, gate_retries, f"ARTIFACT CHANGED {label}; re-running tests and review"
+
+    # ---------- main loop ----------
+
+    def remaining_seconds(self):
+        return float(self.cfg["run"]["max_total_seconds"]) - (time.time() - self.started_wall)
+
+    def usage_budget_total(self):
+        return usage_total(self.usage_totals)
+
+    def check_budget(self, phase):
+        if self.remaining_seconds() <= 0:
+            self.status = "budget_exhausted"
+            self.reason = f"max_total_seconds exceeded before {phase}"
+            return False
+        limits = {
+            "input_tokens": self.cfg["run"].get("max_input_tokens"),
+            "cached_input_tokens": self.cfg["run"].get("max_cached_input_tokens"),
+            "output_tokens": self.cfg["run"].get("max_output_tokens"),
+            "reasoning_output_tokens": self.cfg["run"].get("max_reasoning_tokens"),
+        }
+        for key, limit in limits.items():
+            if limit and int(self.usage_totals.get(key) or 0) >= int(limit):
+                self.status = "budget_exhausted"
+                self.reason = f"max_{key} exceeded before {phase}"
+                return False
+        max_tokens = self.cfg["run"].get("max_total_tokens")
+        if max_tokens and self.usage_budget_total() >= int(max_tokens):
+            self.status = "budget_exhausted"
+            self.reason = f"max_total_tokens exceeded before {phase}"
+            return False
+        return True
+
+    def phase_budget(self, spec_timeout):
+        remaining = self.remaining_seconds()
+        if remaining < 1:
+            return None, True
+        limit = max(1, int(spec_timeout))
+        if remaining < limit:
+            return int(remaining), True
+        return limit, False
+
+    def execute(self, first_session_id=None, followup=None, resumed=False):
+        self.open_log()
+        try:
+            if not resumed:
+                self.preflight()
+                self.prepare_worktree()
+                self.status = "running"
+                self.reason = None
+                self.save_state()
+            if resumed and self.phase in ("reviewed", "commit", "pr") and self.staged_signature:
+                # A previous process was killed after review/commit/PR; finish the
+                # existing artifact instead of re-running the implementation.
+                self.publish_success()
+                return
+            self.status = None
+            self.reason = None
+            feedback = None
+            first_attempt = len(self.attempts) + 1 if first_session_id else 1
+            max_attempts = int(self.cfg["run"]["max_attempts"])
+            max_gate_retries = int(self.cfg["run"].get("max_gate_retries", 2))
+            max_rate_limit_retries = int(self.cfg["run"].get("max_rate_limit_retries", 3))
+            rate_limit_retries = 0
+            done = False
+
+            for attempt in range(first_attempt, max_attempts + 1):
+                if not self.check_budget("before attempt"):
+                    done = True
+                    break
+                session_id = first_session_id if attempt == first_attempt else None
+                if attempt == first_attempt and followup:
+                    prompt = (
+                        f"{followup}\n\n---\n\nOriginal task\n\n{self.task}"
+                        + ("\n\nACCEPTANCE CRITERIA\n" + self.acceptance if self.acceptance else "")
+                    )
+                else:
+                    prompt = build_impl_prompt(
+                        self.cfg,
+                        self.task,
+                        self.acceptance,
+                        str(self.worktree),
+                        self.base_branch,
+                        attempt,
+                        feedback,
+                        self.task_slug,
+                    )
+                timeout, budget_limited = self.phase_budget(int(self.cfg["run"]["attempt_timeout_seconds"]))
+                if timeout is None:
+                    self.status = "budget_exhausted"
+                    self.reason = "max_total_seconds exceeded before implementation"
+                    done = True
+                    break
+                result = self._run_codex(
+                    prompt,
+                    phase="impl",
+                    attempt=attempt,
+                    session_id=session_id,
+                    sandbox="workspace-write",
+                    timeout=timeout,
+                )
+                if result["status"] == "timeout" and budget_limited:
+                    self.status = "budget_exhausted"
+                    self.reason = "max_total_seconds exceeded during implementation"
+                    done = True
+                    break
+                self.attempts.append(
+                    {
+                        "attempt": attempt,
+                        "mode": "resume" if session_id else "new",
+                        "status": result["status"],
+                        "error": result["message"],
+                        "thread_id": result["thread_id"],
+                        "usage": result["usage"],
+                        "usage_reported": result.get("usage_reported"),
+                        "duration_seconds": round(result["duration"], 3),
+                        "raw_file": result["raw_file"],
+                    }
+                )
+                self.logger.event(
+                    "attempt.finished",
+                    attempt=attempt,
+                    status=result["status"],
+                    thread_id=result["thread_id"],
+                    duration_seconds=round(result["duration"], 3),
+                    usage=result["usage"],
+                    usage_reported=result.get("usage_reported"),
+                )
+                self.save_state()
+
+                if result["status"] == "rate_limited":
+                    rate_limit_retries += 1
+                    if rate_limit_retries >= max_rate_limit_retries:
+                        self.status = "budget_exhausted"
+                        self.reason = "rate_limit_retries exhausted"
+                        done = True
+                        break
+                else:
+                    rate_limit_retries = 0
+
+                if result["status"] != "ok":
+                    if result["status"] in ("model_unsupported", "auth_required", "sandbox_denied"):
+                        self.status = "error"
+                        self.reason = result["status"]
+                        self.details["error"] = result["message"]
+                        done = True
+                        break
+                    feedback = f"CODEX EXECUTION FAILED ({result['status']})\n{result['message']}"
+                    if attempt == max_attempts:
+                        if result["status"] == "rate_limited":
+                            self.status = "budget_exhausted"
+                            self.reason = "rate_limited retries exhausted"
+                        elif result["status"] == "timeout":
+                            self.status = "timeout"
+                            self.reason = "attempt timeout exhausted"
+                        else:
+                            self.status = "error"
+                            self.reason = f"implementation attempts exhausted: {result['status']}"
+                        self.details["error"] = result["message"]
+                        done = True
+                        break
+                    continue
+
+                # Run tests/gates on the exact artifact, re-running them if the
+                # worktree changes while a gate is running.
+                gate_retries = 0
+                while not done:
+                    if not self.check_budget("before quality gates"):
+                        done = True
+                        break
+                    diff, stat, signature = self.stage_and_diff()
+                    if not diff.strip():
+                        self.status = "no_changes"
+                        self.reason = "codex made no changes"
+                        done = True
+                        break
+                    self.staged_signature = signature
+
+                    test_timeout, test_limited = self.phase_budget(int(self.cfg["tests"].get("timeout_seconds", 1800)))
+                    if test_timeout is None:
+                        self.status = "budget_exhausted"
+                        self.reason = "max_total_seconds exceeded before tests"
+                        done = True
+                        break
+                    tests = self.run_tests(attempt, timeout=test_timeout)
+                    if not tests["ok"]:
+                        if tests["budget_limited"]:
+                            self.status = "budget_exhausted"
+                            self.reason = "max_total_seconds exceeded during tests"
+                            done = True
+                            break
+                        feedback = f"TESTS FAILED (attempt {attempt})\n{tests['summary']}"
+                        if attempt == max_attempts:
+                            self.status = "tests_failed"
+                            self.reason = "implementation attempts exhausted with failing tests"
+                            done = True
+                            break
+                        break  # next implementation attempt
+
+                    _, _, sig_after_tests = self.stage_and_diff()
+                    stable, gate_retries, message = self.check_artifact_stable(
+                        sig_after_tests, signature, "during tests", gate_retries, max_gate_retries
+                    )
+                    if message is None and not stable:
+                        # check_artifact_stable sets artifact_changed when retries are exhausted
+                        done = True
+                        break
+                    if message:
+                        feedback = message
+                        continue
+
+                    _, _, sig_before_review = self.stage_and_diff()
+                    review_timeout, _ = self.phase_budget(int(self.cfg["review"]["timeout_seconds"]))
+                    if review_timeout is None:
+                        self.status = "budget_exhausted"
+                        self.reason = "max_total_seconds exceeded before review"
+                        done = True
+                        break
+                    review = self.run_review(
+                        attempt,
+                        tests["summary"],
+                        timeout=review_timeout,
+                        gate_round=gate_retries + 1,
+                    )
+                    if not review["valid"]:
+                        if review.get("budget_limited"):
+                            self.status = "budget_exhausted"
+                            self.reason = "max_total_seconds exceeded during review"
+                            done = True
+                            break
+                        self.status = "review_invalid"
+                        self.reason = review.get("message") or "review output invalid"
+                        done = True
+                        break
+                    self.review_summary = f"{review['verdict']} ({len(review['findings'])} findings)"
+
+                    _, _, sig_after_review = self.stage_and_diff()
+                    stable, gate_retries, message = self.check_artifact_stable(
+                        sig_after_review, sig_before_review, "after review", gate_retries, max_gate_retries
+                    )
+                    if message is None and not stable:
+                        done = True
+                        break
+                    if message:
+                        feedback = message
+                        # Re-run fast tests on the changed artifact before re-review.
+                        test_timeout, test_limited = self.phase_budget(
+                            int(self.cfg["tests"].get("timeout_seconds", 1800))
+                        )
+                        if test_timeout is None:
+                            self.status = "budget_exhausted"
+                            self.reason = "max_total_seconds exceeded before re-running tests"
+                            done = True
+                            break
+                        tests_again = self.run_tests(attempt, timeout=test_timeout)
+                        if not tests_again["ok"]:
+                            if tests_again["budget_limited"]:
+                                self.status = "budget_exhausted"
+                                self.reason = "max_total_seconds exceeded during re-run tests"
+                                done = True
+                                break
+                            feedback = f"TESTS FAILED AFTER ARTIFACT CHANGE (attempt {attempt})\n{tests_again['summary']}"
+                            if attempt == max_attempts:
+                                self.status = "tests_failed"
+                                self.reason = "implementation attempts exhausted after artifact change"
+                                done = True
+                                break
+                            break  # next implementation attempt
+                        continue
+                    self.staged_signature = sig_after_review
+
+                    blocking = set(self.cfg["review"].get("blocking_severities") or ["blocking"])
+                    has_blocking = any(f.get("severity") in blocking for f in review["findings"])
+                    if review["verdict"] == "approve" and not (self.cfg["review"].get("require_approve") and has_blocking):
+                        self.review_summary = f"approve ({len(review['findings'])} findings)"
+                        self.staged_signature = sig_after_review
+                        self.phase = "reviewed"
+                        self.save_state()
+
+                        # Full regression/perf only after independent review approval.
+                        reg_timeout, _ = self.phase_budget(int(self.cfg["tests"].get("regression_timeout_seconds", 1800)))
+                        if reg_timeout is None:
+                            self.status = "budget_exhausted"
+                            self.reason = "max_total_seconds exceeded before regression tests"
+                            done = True
+                            break
+                        regression = self.run_regression(attempt, timeout=reg_timeout)
+                        if not regression["ok"]:
+                            if regression["budget_limited"]:
+                                self.status = "budget_exhausted"
+                                self.reason = "max_total_seconds exceeded during regression tests"
+                                done = True
+                                break
+                            feedback = f"REGRESSION TESTS FAILED (attempt {attempt})\n{regression['summary']}"
+                            if attempt == max_attempts:
+                                self.status = "regression_failed"
+                                self.reason = "implementation attempts exhausted with failing regression tests"
+                                done = True
+                                break
+                            break  # next implementation attempt, then re-review
+
+                        _, _, sig_after_regression = self.stage_and_diff()
+                        stable, gate_retries, message = self.check_artifact_stable(
+                            sig_after_regression, sig_after_review, "after review before regression", gate_retries, max_gate_retries
+                        )
+                        if message is None and not stable:
+                            done = True
+                            break
+                        if message:
+                            feedback = message
+                            continue
+
+                        perf_timeout, _ = self.phase_budget(int(self.cfg["tests"].get("perf_timeout_seconds", 1800)))
+                        if perf_timeout is None:
+                            self.status = "budget_exhausted"
+                            self.reason = "max_total_seconds exceeded before perf check"
+                            done = True
+                            break
+                        perf = self.run_perf(attempt, timeout=perf_timeout)
+                        if not perf["ok"] and self.cfg["tests"].get("perf_blocks"):
+                            if perf["budget_limited"]:
+                                self.status = "budget_exhausted"
+                                self.reason = "max_total_seconds exceeded during perf check"
+                                done = True
+                                break
+                            feedback = f"PERF CHECK FAILED (attempt {attempt})\n{perf['summary']}"
+                            if attempt == max_attempts:
+                                self.status = "perf_failed"
+                                self.reason = "implementation attempts exhausted with failing perf check"
+                                done = True
+                                break
+                            break  # next implementation attempt, then re-review
+
+                        _, _, sig_after_perf = self.stage_and_diff()
+                        stable, gate_retries, message = self.check_artifact_stable(
+                            sig_after_perf, sig_after_regression, "after regression before perf", gate_retries, max_gate_retries
+                        )
+                        if message is None and not stable:
+                            done = True
+                            break
+                        if message:
+                            feedback = message
+                            continue
+
+                        self.status = "success"
+                        self._approved = True
+                        done = True
+                        break
+                    feedback = "INDEPENDENT REVIEW REJECTED\n" + format_findings(review["findings"])
+                    if attempt == max_attempts:
+                        self.status = "rejected"
+                        self.reason = "implementation attempts exhausted after review rejection"
+                        done = True
+                        break
+                    break  # next implementation attempt
+
+                if done:
+                    break
+
+            if self._approved:
+                if not self.check_budget("final publish"):
+                    self._approved = False
+                else:
+                    self.publish_success()
+        except Cancelled:
+            self.status = "cancelled"
+            self.reason = "cancelled by signal"
+            self.details["signal"] = "SIGINT/SIGTERM"
+        except HarnessError as exc:
+            self.status = self.status or "error"
+            self.reason = exc.reason
+            self.details["error"] = exc.message
+            self.details["details"] = exc.details
+        except Exception as exc:  # pragma: no cover - defensive
+            self.status = self.status or "error"
+            self.reason = "internal_error"
+            self.details["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.finalize_status()
+            if self.logger:
+                self.logger.event(
+                    "run.finished",
+                    status=self.status,
+                    reason=self.reason,
+                    attempts=len(self.attempts),
+                    usage=self.usage_totals,
+                    elapsed_seconds=round(time.time() - self.started_wall, 3),
+                    pr=self.pr,
+                )
+                self.logger.close()
+
+    def finalize_status(self):
+        # If the loop broke for a non-error reason, keep it; otherwise default.
+        if self.status:
+            return
+        if self.attempts and self.attempts[-1]["status"] == "ok":
+            self.status = "unknown"
+            self.reason = "pipeline ended without a terminal status"
+        else:
+            self.status = "error"
+            self.reason = self.reason or "no terminal status"
+
+    def run_dir_state(self):
+        return {
+            "schema": SCHEMA,
+            "run_id": self.run_id,
+            "profile": self.profile_path,
+            "task_id": self.task_id,
+            "task": self.task,
+            "task_source": self.task_source,
+            "acceptance": self.acceptance,
+            "repo": str(self.repo) if self.repo else self.cfg.get("_repo"),
+            "base_branch": self.base_branch,
+            "base_sha": self.base_sha,
+            "branch": self.branch,
+            "worktree": str(self.worktree) if self.worktree else None,
+            "model": self.model.get("slug") if self.model else None,
+            "review_model": self.review_model_slug if hasattr(self, "review_model_slug") else None,
+            "auth_mode": self.auth_mode,
+            "codex_version": self.version,
+            "thread_ids": self.thread_ids,
+            "impl_thread_ids": self.impl_thread_ids,
+            "review_thread_ids": self.review_thread_ids,
+            "attempts": self.attempts,
+            "usage_totals": self.usage_totals,
+            "usage_budget_total": self.usage_budget_total(),
+            "commit_sha": self.commit_sha,
+            "phase": self.phase,
+            "staged_signature": self.staged_signature,
+            "thread_usage_baselines": self.thread_baselines,
+            "status": self.status,
+            "reason": self.reason,
+            "details": self.details,
+            "tests_summary": self.test_summary,
+            "review_summary": self.review_summary,
+            "pr": self.pr,
+            "started_at": self.started_utc,
+            "finished_at": utcnow(),
+            "elapsed_seconds": round(time.time() - self.started_wall, 3),
+            "config": {
+                key: value
+                for key, value in self.cfg.items()
+                if not key.startswith("_")
+            },
+        }
+
+    def save_state(self):
+        write_json(self.run_dir / "run.json", self.run_dir_state())
+
+
+# ---------------------------------------------------------------------------
+# Commands
+
+
+def cmd_doctor(args):
+    cfg = load_config(args.profile) if args.profile else deep_merge(DEFAULT_CONFIG, {})
+    cfg["_repo"] = cfg.get("repo") or "."
+    checks = {}
+    try:
+        checks["codex_version"] = codex_version(cfg["codex_bin"])
+    except HarnessError as exc:
+        checks["codex_version"] = {"error": exc.message}
+    try:
+        checks["auth_mode"] = check_auth(cfg, cfg["codex_bin"])
+    except HarnessError as exc:
+        checks["auth_mode"] = {"error": exc.reason, "message": exc.message}
+    try:
+        models = fetch_catalog(cfg)
+        checks["model_count"] = len(models)
+        visible = [
+            {"slug": m.get("slug"), "description": m.get("description"),
+             "context_window": m.get("context_window"), "visibility": m.get("visibility"),
+             "supported_in_api": m.get("supported_in_api")}
+            for m in models
+            if m.get("visibility") == "list"
+        ]
+        checks["models"] = visible
+    except HarnessError as exc:
+        checks["model_catalog"] = {"error": exc.reason, "message": exc.message}
+    if args.profile:
+        try:
+            cfg2 = load_config(args.profile)
+            repo = cfg2.get("repo") or "."
+            proc = run_capture(["git", "-C", repo, "rev-parse", "--show-toplevel"], timeout=30)
+            checks["repo"] = proc["stdout"].strip() if proc["returncode"] == 0 else "unknown"
+            checks["base_branch"] = cfg2["git"]["base_branch"]
+        except HarnessError as exc:
+            checks["profile"] = {"error": exc.reason, "message": exc.message}
+    if args.json:
+        print(json.dumps(checks, ensure_ascii=False, indent=2))
+    else:
+        print("codex-harness doctor")
+        for key, value in checks.items():
+            print(f"- {key}: {json.dumps(value, ensure_ascii=False)}")
+    return EXIT_OK
+
+
+def cmd_validate(args):
+    cfg = load_config(args.profile)
+    repo = args.repo or cfg.get("repo") or "."
+    cfg["_repo"] = repo
+    # Resolve model without writing anything.
+    models = fetch_catalog(cfg)
+    chosen = choose_model(cfg, models, explicit=args.model)
+    review_pref = cfg["review"].get("model")
+    review_model = choose_model(cfg, models, explicit=review_pref) if review_pref else chosen
+    print(json.dumps({
+        "ok": True,
+        "profile": cfg["_profile_path"],
+        "repo": str(Path(repo).expanduser().resolve()),
+        "base_branch": cfg["git"]["base_branch"],
+        "model": chosen.get("slug"),
+        "review_model": review_model.get("slug"),
+        "max_attempts": cfg["run"]["max_attempts"],
+        "attempt_timeout_seconds": cfg["run"]["attempt_timeout_seconds"],
+        "max_total_seconds": cfg["run"]["max_total_seconds"],
+        "tests_cmd": cfg["tests"]["cmd"],
+        "review_enabled": cfg["review"]["enabled"],
+        "pr_enabled": cfg["pr"]["enabled"],
+    }, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def cmd_run(args):
+    cfg = load_config(args.profile)
+    cfg["_repo"] = args.repo or cfg.get("repo") or os.getcwd()
+    if args.runs_root:
+        cfg["runs_root"] = args.runs_root
+    if args.issue is not None and (args.task_file or args.task_text):
+        raise HarnessError("invalid_config", "use --issue or a task file/text, not both", EXIT_PREFLIGHT)
+    if args.issue is not None:
+        if not shutil.which("gh"):
+            raise HarnessError("gh_missing", "--issue requires `gh` in PATH", EXIT_PREFLIGHT)
+        issue_proc = run_capture(
+            ["gh", "issue", "view", str(args.issue), "--json", "title,body"],
+            cwd=cfg["_repo"],
+            timeout=60,
+        )
+        if issue_proc["returncode"] != 0:
+            raise HarnessError(
+                "issue_fetch_failed",
+                f"`gh issue view {args.issue}` failed: {tail(issue_proc['stderr'], 800)}",
+                EXIT_PREFLIGHT,
+            )
+        try:
+            issue = json.loads(issue_proc["stdout"])
+        except json.JSONDecodeError as exc:
+            raise HarnessError("issue_fetch_failed", f"gh issue view returned invalid JSON: {exc}", EXIT_PREFLIGHT)
+        task = f"{issue.get('title') or ''}\n\n{issue.get('body') or ''}".strip()
+        task_source = f"issue:{args.issue}"
+    else:
+        task = read_task_input(args.task_file, args.task_text, "task")
+        task_source = None
+    acceptance = read_task_input(args.acceptance_file, args.acceptance_text, "acceptance", required=False)
+    if args.model:
+        cfg["model"]["preferred"] = args.model
+    if args.no_pr:
+        cfg["pr"]["enabled"] = False
+    if args.test_cmd:
+        cfg["tests"]["cmd"] = args.test_cmd
+
+    run_dir = Path(args.out).expanduser().resolve() if args.out else (
+        Path(cfg["runs_root"]).expanduser().resolve() / (
+            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+        )
+    )
+    try:
+        run_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        raise HarnessError(
+            "run_dir_exists",
+            f"run directory already exists: {run_dir} (refusing to share or overwrite it)",
+            EXIT_PREFLIGHT,
+        )
+
+    task_id = args.task_id or slugify(task[:80])
+    runner = Runner(cfg, args.profile, task_id, task, acceptance, run_dir, task_source=task_source)
+    if args.dry_run:
+        # Preflight without a worktree: validate auth/model/repo/base only.
+        runner.open_log()
+        try:
+            runner.preflight()
+            runner.logger.event("dry_run", planned_branch_prefix=cfg["git"]["branch_prefix"], run_dir=str(run_dir))
+            print(json.dumps({
+                "ok": True,
+                "run_dir": str(run_dir),
+                "model": runner.model.get("slug"),
+                "review_model": runner.review_model_slug,
+                "repo": str(runner.repo),
+                "base_branch": runner.base_branch,
+                "base_sha": runner.base_sha,
+                "max_attempts": cfg["run"]["max_attempts"],
+                "tests_cmd": cfg["tests"]["cmd"],
+            }, ensure_ascii=False, indent=2))
+            return EXIT_OK
+        except HarnessError as exc:
+            runner.logger.event("dry_run.failed", reason=exc.reason, message=exc.message)
+            print(json.dumps({"ok": False, "reason": exc.reason, "message": exc.message}, ensure_ascii=False), file=sys.stderr)
+            return exc.exit_code
+        finally:
+            runner.logger.close()
+
+    runner.execute()
+    runner.save_state()
+    summary = runner.run_dir_state()
+    print(json.dumps({
+        "run_id": runner.run_id,
+        "status": runner.status,
+        "reason": runner.reason,
+        "attempts": len(runner.attempts),
+        "usage": runner.usage_totals,
+        "elapsed_seconds": round(time.time() - runner.started_wall, 3),
+        "pr": runner.pr,
+        "run_dir": str(runner.run_dir),
+    }, ensure_ascii=False, indent=2))
+    return runner.status_exit_code()
+
+
+def cmd_resume(args):
+    run_dir = resolve_run_dir(args)
+    state = load_json(run_dir / "run.json")
+    cfg = load_config(state["profile"])
+    cfg["_repo"] = state.get("repo") or os.getcwd()
+    runner = Runner(
+        cfg,
+        state["profile"],
+        state.get("task_id") or slugify(state.get("task", "")[:80]),
+        state.get("task", ""),
+        state.get("acceptance") or "",
+        run_dir,
+    )
+    runner.attempts = state.get("attempts", [])
+    runner.thread_ids = state.get("thread_ids", [])
+    runner.impl_thread_ids = state.get("impl_thread_ids") or [
+        item.get("thread_id") for item in runner.attempts if item.get("thread_id")
+    ]
+    runner.review_thread_ids = state.get("review_thread_ids", [])
+    runner.usage_totals = {key: int((state.get("usage_totals") or {}).get(key) or 0) for key in USAGE_KEYS}
+    runner.thread_baselines = state.get("thread_usage_baselines") or {}
+    runner.status = state.get("status")
+    runner.reason = state.get("reason")
+    runner.repo = state.get("repo")
+    runner.base_branch = state.get("base_branch") or cfg["git"]["base_branch"]
+    runner.base_sha = state.get("base_sha")
+    runner.branch = state.get("branch")
+    runner.worktree = Path(state["worktree"]) if state.get("worktree") else None
+    runner.commit_sha = state.get("commit_sha")
+    runner.phase = state.get("phase")
+    runner.staged_signature = state.get("staged_signature")
+    runner.test_summary = state.get("tests_summary") or "not run"
+    runner.review_summary = state.get("review_summary") or "not run"
+    runner.pr = state.get("pr") or {"status": "not_attempted"}
+    runner.model = {"slug": state["model"]} if state.get("model") else None
+    if runner.model is None:
+        models = fetch_catalog(cfg)
+        runner.model = choose_model(cfg, models)
+    runner.model_slug = runner.model["slug"]
+    runner.review_model_slug = state.get("review_model") or runner.model_slug
+    runner.review_model = {"slug": runner.review_model_slug}
+    runner.reasoning_effort = cfg["model"].get("reasoning_effort") or "high"
+    runner.review_reasoning_effort = cfg["review"].get("reasoning_effort") or runner.reasoning_effort
+    runner.provider = cfg["model"].get("provider") or "chatgpt"
+    runner.review_provider = cfg["review"].get("provider") or runner.provider
+    runner.auth_mode = state.get("auth_mode")
+    runner.version = state.get("codex_version")
+    runner.started_wall = time.time() - float(state.get("elapsed_seconds") or 0)
+    runner.started_utc = state.get("started_at") or utcnow()
+
+    if not runner.worktree or not runner.worktree.is_dir():
+        raise HarnessError("worktree_missing", f"worktree not found: {runner.worktree}", EXIT_PREFLIGHT)
+    if runner.status == "success":
+        raise HarnessError("run_not_resumable", f"run status is {runner.status}; nothing to resume", EXIT_PREFLIGHT)
+    if runner.status in ("cancelled", "pr_failed") and runner.phase not in ("commit", "pr"):
+        raise HarnessError("run_not_resumable", f"run status is {runner.status}; nothing to resume", EXIT_PREFLIGHT)
+    can_finish_existing = runner.phase in ("reviewed", "commit", "pr") and bool(runner.staged_signature)
+    max_attempts = int(cfg["run"]["max_attempts"])
+    if not can_finish_existing and len(runner.attempts) >= max_attempts:
+        raise HarnessError(
+            "no_attempts_left",
+            f"run already used {len(runner.attempts)} of {max_attempts} attempts; start a new run",
+            EXIT_BUDGET,
+        )
+
+    try:
+        runner.validate_resume()
+    except HarnessError as exc:
+        runner.status = "error"
+        runner.reason = exc.reason
+        runner.details["error"] = exc.message
+        runner.details["details"] = exc.details
+        runner.save_state()
+        raise
+
+    message = args.message or "Continue."
+    runner.execute(
+        first_session_id=runner.impl_thread_ids[-1] if runner.impl_thread_ids else (runner.thread_ids[-1] if runner.thread_ids else None),
+        followup=message,
+        resumed=True,
+    )
+    runner.save_state()
+    print(json.dumps({
+        "run_id": runner.run_id,
+        "status": runner.status,
+        "reason": runner.reason,
+        "attempts": len(runner.attempts),
+        "pr": runner.pr,
+        "run_dir": str(runner.run_dir),
+    }, ensure_ascii=False, indent=2))
+    return runner.status_exit_code()
+
+
+def resolve_run_dir(args):
+    if getattr(args, "run_dir", None):
+        return Path(args.run_dir).expanduser().resolve()
+    run_id = getattr(args, "run_id", None)
+    if not run_id:
+        raise HarnessError("run_id_required", "provide --run-dir or --run-id", EXIT_PREFLIGHT)
+    root = Path(getattr(args, "runs_root", None) or "~/codex-harness/runs").expanduser().resolve()
+    candidate = root / run_id
+    if not candidate.is_dir():
+        raise HarnessError("run_not_found", f"run directory not found: {candidate}", EXIT_PREFLIGHT)
+    return candidate
+
+
+def status_exit(self):
+    mapping = {
+        "success": EXIT_OK,
+        "pr_failed": EXIT_PR,
+        "cancelled": EXIT_CANCELLED,
+        "budget_exhausted": EXIT_BUDGET,
+        "review_invalid": EXIT_GATE,
+        "no_changes": EXIT_GATE,
+        "tests_failed": EXIT_GATE,
+        "rejected": EXIT_GATE,
+        "regression_failed": EXIT_GATE,
+        "perf_failed": EXIT_GATE,
+        "commit_failed": EXIT_GATE,
+        "commit_tree_mismatch": EXIT_GATE,
+        "artifact_changed": EXIT_GATE,
+        "base_branch_advanced": EXIT_GATE,
+        "base_branch_unavailable": EXIT_GATE,
+        "timeout": EXIT_GATE,
+        "error": EXIT_PREFLIGHT,
+    }
+    return mapping.get(self.status, EXIT_INTERNAL)
+
+
+Runner.status_exit_code = status_exit
+
+
+def cmd_list(args):
+    root = Path(args.runs_root).expanduser().resolve()
+    if not root.is_dir():
+        print(json.dumps({"runs": []}))
+        return EXIT_OK
+    runs = []
+    for path in sorted(root.iterdir(), reverse=True):
+        state_path = path / "run.json"
+        if not state_path.is_file():
+            continue
+        try:
+            state = load_json(state_path)
+        except Exception:
+            continue
+        runs.append({
+            "run_id": state.get("run_id", path.name),
+            "status": state.get("status"),
+            "reason": state.get("reason"),
+            "task_id": state.get("task_id"),
+            "model": state.get("model"),
+            "attempts": len(state.get("attempts") or []),
+            "pr": (state.get("pr") or {}).get("status"),
+            "started_at": state.get("started_at"),
+        })
+    print(json.dumps({"runs": runs}, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def cmd_report(args):
+    run_dir = resolve_run_dir(args)
+    state = load_json(run_dir / "run.json")
+    if args.json:
+        print(json.dumps(state, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps({
+            "run_id": state.get("run_id"),
+            "status": state.get("status"),
+            "reason": state.get("reason"),
+            "model": state.get("model"),
+            "attempts": len(state.get("attempts") or []),
+            "usage_totals": state.get("usage_totals"),
+            "elapsed_seconds": state.get("elapsed_seconds"),
+            "pr": state.get("pr"),
+            "tests_summary": state.get("tests_summary"),
+            "review_summary": state.get("review_summary"),
+            "run_dir": str(run_dir),
+        }, ensure_ascii=False, indent=2))
+    return EXIT_OK
+
+
+def cmd_batch(args):
+    jobs = load_json(args.jobs)
+    if not isinstance(jobs, list) or not jobs:
+        raise HarnessError("invalid_jobs", "jobs file must be a non-empty JSON array", EXIT_PREFLIGHT)
+    parallel = max(1, int(args.parallel))
+    batch_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    batch_dir = Path(args.out).expanduser().resolve() if args.out else (
+        Path("~/codex-harness/runs").expanduser().resolve() / f"batch-{batch_id}"
+    )
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    logger = Logger(batch_dir / "events.jsonl")
+    logger.event("batch.started", batch_id=batch_id, jobs=len(jobs), parallel=parallel)
+
+    script = str(Path(__file__).resolve())
+    procs = []
+    next_index = 0
+    results = {}
+    cancelled = False
+
+    def spawn(job, index):
+        job_dir = batch_dir / f"job-{index:03d}-{slugify(job.get('id', str(index)), 40)}"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        if job.get("task_file"):
+            task_file = str(Path(job["task_file"]).expanduser().resolve())
+        else:
+            task_file = str(job_dir / "task.md")
+            Path(task_file).write_text(job.get("task", ""), encoding="utf-8")
+        cmd = [
+            sys.executable, script, "run",
+            "--profile", args.profile,
+            "--task-file", task_file,
+            "--task-id", str(job.get("id", f"job-{index}")),
+            "--runs-root", str(batch_dir),
+        ]
+        if job.get("acceptance_file"):
+            cmd += ["--acceptance-file", str(Path(job["acceptance_file"]).expanduser().resolve())]
+        elif job.get("acceptance"):
+            cmd += ["--acceptance-text", str(job["acceptance"])]
+        if job.get("model"):
+            cmd += ["--model", str(job["model"])]
+        if job.get("no_pr"):
+            cmd += ["--no-pr"]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=open(job_dir / "stdout.log", "w", encoding="utf-8"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        logger.event("job.started", index=index, job_id=job.get("id"), pid=proc.pid, dir=str(job_dir))
+        return proc, job_dir
+
+    try:
+        while next_index < len(jobs) or procs:
+            while len(procs) < parallel and next_index < len(jobs):
+                proc, job_dir = spawn(jobs[next_index], next_index)
+                procs.append({"proc": proc, "job_dir": job_dir, "index": next_index, "job": jobs[next_index]})
+                next_index += 1
+            time.sleep(0.5)
+            still = []
+            for item in procs:
+                code = item["proc"].poll()
+                if code is None:
+                    still.append(item)
+                    continue
+                results[item["index"]] = {"job_id": item["job"].get("id"), "exit_code": code, "dir": str(item["job_dir"])}
+                logger.event("job.finished", index=item["index"], job_id=item["job"].get("id"), exit_code=code)
+            procs = still
+    except Cancelled:
+        cancelled = True
+        for item in procs:
+            _killpg(item["proc"])
+        for item in procs:
+            try:
+                item["proc"].wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                _killpg(item["proc"], signal.SIGKILL)
+    finally:
+        summary = {
+            "batch_id": batch_id,
+            "cancelled": cancelled,
+            "results": [results.get(i) for i in range(len(jobs))],
+        }
+        write_json(batch_dir / "batch.json", summary)
+        logger.event("batch.finished", cancelled=cancelled, results=summary["results"])
+        logger.close()
+    if cancelled:
+        return EXIT_CANCELLED
+    if all(r and r["exit_code"] == EXIT_OK for r in results.values()):
+        return EXIT_OK
+    return EXIT_GATE
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="codex-harness", description="Generic gated coding harness on the Codex CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(p):
+        p.add_argument("--profile", required=True, help="path to profile JSON")
+        p.add_argument("--repo", default=None, help="repository path (default: profile repo or cwd)")
+        p.add_argument("--runs-root", default=None, help="override runs root")
+
+    doctor = sub.add_parser("doctor", help="check auth, model catalog, git, gh, and profile")
+    doctor.add_argument("--profile", default=None)
+    doctor.add_argument("--json", action="store_true")
+    doctor.set_defaults(func=cmd_doctor)
+
+    validate = sub.add_parser("validate", help="validate a profile and resolve models without running")
+    add_common(validate)
+    validate.add_argument("--model", default=None, help="explicit model slug (validated against catalog)")
+    validate.set_defaults(func=cmd_validate)
+
+    run = sub.add_parser("run", help="run one task through the full lifecycle")
+    add_common(run)
+    run.add_argument("--task-file", default=None)
+    run.add_argument("--task-text", default=None)
+    run.add_argument("--acceptance-file", default=None)
+    run.add_argument("--acceptance-text", default=None)
+    run.add_argument("--task-id", default=None)
+    run.add_argument("--issue", type=int, default=None, help="fetch a GitHub issue with `gh issue view` as the task")
+    run.add_argument("--out", default=None, help="run directory (default: runs root/<timestamp>-<uuid>)")
+    run.add_argument("--model", default=None, help="explicit model slug (validated)")
+    run.add_argument("--no-pr", action="store_true", help="disable PR creation for this run")
+    run.add_argument("--test-cmd", default=None, help="override tests.cmd (shell string)")
+    run.add_argument("--dry-run", action="store_true", help="preflight and plan only")
+    run.set_defaults(func=cmd_run)
+
+    resume = sub.add_parser("resume", help="resume a run using its stored session and worktree")
+    resume.add_argument("--run-dir", default=None)
+    resume.add_argument("--run-id", default=None)
+    resume.add_argument("--runs-root", default=None)
+    resume.add_argument("--message", required=True, help="follow-up message to send to the implementation session")
+    resume.set_defaults(func=cmd_resume)
+
+    list_ = sub.add_parser("list", help="list runs")
+    list_.add_argument("--runs-root", default="~/codex-harness/runs")
+    list_.set_defaults(func=cmd_list)
+
+    report = sub.add_parser("report", help="show a run summary")
+    report.add_argument("--run-dir", default=None)
+    report.add_argument("--run-id", default=None)
+    report.add_argument("--runs-root", default=None)
+    report.add_argument("--json", action="store_true")
+    report.set_defaults(func=cmd_report)
+
+    batch = sub.add_parser("batch", help="run multiple tasks in parallel worktrees")
+    batch.add_argument("--profile", required=True)
+    batch.add_argument("--jobs", required=True, help="JSON array of {id,task|task_file,acceptance,...}")
+    batch.add_argument("--parallel", type=int, default=2)
+    batch.add_argument("--out", default=None)
+    batch.set_defaults(func=cmd_batch)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command in ("run", "resume", "batch"):
+            def handler(signum, frame):
+                raise Cancelled(signum)
+            signal.signal(signal.SIGINT, handler)
+            signal.signal(signal.SIGTERM, handler)
+        return args.func(args)
+    except HarnessError as exc:
+        print(json.dumps({"ok": False, "reason": exc.reason, "message": exc.message}, ensure_ascii=False), file=sys.stderr)
+        return exc.exit_code
+    except Cancelled:
+        print(json.dumps({"ok": False, "status": "cancelled"}, ensure_ascii=False), file=sys.stderr)
+        return EXIT_CANCELLED
+    except Exception as exc:  # pragma: no cover - defensive
+        print(json.dumps({"ok": False, "reason": "internal_error", "message": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        return EXIT_INTERNAL
+
+
+if __name__ == "__main__":
+    sys.exit(main())
