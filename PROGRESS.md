@@ -12,6 +12,7 @@ Updated: 2026-12-13 (JST)
 - Phase 6 run started: harness background session `proc_05a7ae6bb085`, log `/Users/ataka/.hermes/cache/scratch/phase6/run219.log`, profile `/Users/ataka/.hermes/cache/scratch/phase6/profile-issue219.json`, task/acceptance in the same directory. Model resolved by the harness: `gpt-6.2-sol` (current settings; no change).
 - #219 result: **no longer reproduces at base `17ade61`**; `--check` returned `CompleteWithNotes`, `defects: none`, only `4c1c`. Codex stopped per the no-reproduction instruction; no diff/commit/PR. Next issue: **#209** (bench_one PV witness vs redundant line presentation), unassigned, no open PR/head branch found.
 - #209 run started: harness background session `proc_336a0e744a44`, log `/Users/ataka/.hermes/cache/scratch/phase6/run209.log`, profile `/Users/ataka/.hermes/cache/scratch/phase6/profile-issue209.json`, task/acceptance in the same directory. Model resolved by the harness: `gpt-6.2-sol` (current settings; no change).
+- #209 first run (`20261213T101122Z-b95a0647`): reproduced the 11-move witness as bare `PV`; Codex stopped for a spec decision because the glossary defines PV as filtered and the issue's "redundant as PV" proposal conflicted. No diff/commit/PR. Hermes decision: keep glossary definitions; add explicit `WITNESS_PV` / `REDUNDANT_PV` and `PRESENTATION_PV` only if defined (else undetermined); no silent substitution. Rerun started as session `proc_1bf67e8ee810`, log `run209-r2.log`.
 
 ## Active run
 - Run dir: (fill from harness output)
