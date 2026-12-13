@@ -10,6 +10,8 @@ Updated: 2026-12-13 (JST)
 - Phase 6 issue selected: **#219** (`[Bug] 成・不成だけが違う二つの1手詰を余詰と分類する（T18）`). Not assigned, no open PR/head branch found; reproduction commit `3f343c5a015601eeaf29fe5442740134a56a079b`. Prefer low-impact check/evaluation bug; no proof-contract change expected.
 - Harness run: pending/see below.
 - Phase 6 run started: harness background session `proc_05a7ae6bb085`, log `/Users/ataka/.hermes/cache/scratch/phase6/run219.log`, profile `/Users/ataka/.hermes/cache/scratch/phase6/profile-issue219.json`, task/acceptance in the same directory. Model resolved by the harness: `gpt-6.2-sol` (current settings; no change).
+- #219 result: **no longer reproduces at base `17ade61`**; `--check` returned `CompleteWithNotes`, `defects: none`, only `4c1c`. Codex stopped per the no-reproduction instruction; no diff/commit/PR. Next issue: **#209** (bench_one PV witness vs redundant line presentation), unassigned, no open PR/head branch found.
+- #209 run started: harness background session `proc_336a0e744a44`, log `/Users/ataka/.hermes/cache/scratch/phase6/run209.log`, profile `/Users/ataka/.hermes/cache/scratch/phase6/profile-issue209.json`, task/acceptance in the same directory. Model resolved by the harness: `gpt-6.2-sol` (current settings; no change).
 
 ## Active run
 - Run dir: (fill from harness output)
