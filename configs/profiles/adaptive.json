@@ -1,0 +1,32 @@
+{
+  "schema": "codex-harness/v1",
+  "model": {"preferred": "gpt-6.2-sol", "reasoning_effort": "low"},
+  "review": {
+    "model": "gpt-6.2-sol",
+    "reasoning_effort": "medium",
+    "timeout_seconds": 240
+  },
+  "routing": {
+    "impl_tiers": [
+      {"model": "gpt-6.2-sol", "reasoning_effort": "low"},
+      {"model": "gpt-6.2-sol", "reasoning_effort": "medium"},
+      {"model": "gpt-6.2-astra", "reasoning_effort": "medium"}
+    ],
+    "review_tiers": [
+      {"model": "gpt-6.2-sol", "reasoning_effort": "medium"},
+      {"model": "gpt-6.2-astra", "reasoning_effort": "high"}
+    ],
+    "reuse_session_on_retry": true,
+    "reuse_session_same_model_only": true
+  },
+  "run": {
+    "max_attempts": 3,
+    "attempt_timeout_seconds": 900,
+    "max_total_seconds": 2400,
+    "max_total_tokens": 500000,
+    "max_rate_limit_retries": 0,
+    "review_retries": 1
+  },
+  "git": {"commit_enabled": false},
+  "pr": {"enabled": false}
+}

@@ -1047,6 +1047,9 @@ class TestPrAndBatch(HarnessTestCase):
         self.assertIn(state["branch"], branches)
 
     def test_pr_push_failure_does_not_create_pr(self):
+        gh = self.bin_dir / "gh"
+        gh.write_text(GH_STUB, encoding="utf-8")
+        gh.chmod(0o755)
         self._write_profile(pr={"enabled": True, "draft": True})
         proc = self._run(
             env={

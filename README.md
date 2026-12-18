@@ -146,3 +146,7 @@ rust-tsume のフル `cargo test --release` は komagomari 監査テストを含
 - バッチの並列はテスト済みだが、大量の同時 Codex 実行時のレート制限はプロファイル側の `max_attempts`/リトライで吸収する前提。
 - 実 GitHub への PR 作成と rust-tsume フルテストは未実測（スタブと dry-run で確認）。
 - run ディレクトリにはタスク本文・diff・ログが残る。共有/バックアップ対象に含める場合は権限に注意。不要になった worktree/run は手動で削除する（`git worktree remove <path>`、run ディレクトリは rm）。
+
+## Codex アプリ、モデル切替、利用量集計
+
+[ハーネスの設計と使い方](docs/HARNESS_DESIGN.md) に、アプリ用スキル、適応型プロファイル、読み取り専用監査、トークン・金額・サブスクリプション枠の集計手順を掲載しています。

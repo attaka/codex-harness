@@ -221,6 +221,7 @@ DEFAULT_CONFIG = {
         "models": {},
     },
     "git": {
+        "commit_enabled": True,
         "base_branch": "main",
         "branch_prefix": "codex-harness/",
         "commit_message": "codex-harness: {task_slug}",
@@ -251,7 +252,7 @@ DEFAULT_CONFIG = {
 }
 
 
-def load_config(path):
+def load_config(path, *, require_tests=True):
     path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise HarnessError("config_not_found", f"config not found: {path}", EXIT_PREFLIGHT)
@@ -264,11 +265,11 @@ def load_config(path):
     cfg = deep_merge(DEFAULT_CONFIG, profile)
     cfg["_profile_path"] = str(path)
     cfg["_profile_dir"] = str(path.parent)
-    validate_config(cfg)
+    validate_config(cfg, require_tests=require_tests)
     return cfg
 
 
-def validate_config(cfg):
+def validate_config(cfg, *, require_tests=True):
     errors = []
     run = cfg["run"]
     if not isinstance(run.get("max_attempts"), int) or run["max_attempts"] < 1:
@@ -308,6 +309,9 @@ def validate_config(cfg):
             if not isinstance(routing.get(bool_key, False), bool):
                 errors.append(f"routing.{bool_key} must be a bool")
 
+    if not isinstance(cfg["git"].get("commit_enabled"), bool):
+        errors.append("git.commit_enabled must be a bool")
+
     pricing = cfg.get("pricing") or {}
     if not isinstance(pricing, dict):
         errors.append("pricing must be an object")
@@ -334,7 +338,7 @@ def validate_config(cfg):
     tests = cfg["tests"]
     if not isinstance(tests.get("cmd"), (list, str)):
         errors.append("tests.cmd must be a list or string")
-    if not tests.get("cmd") and tests.get("optional") is not True:
+    if require_tests and not tests.get("cmd") and tests.get("optional") is not True:
         errors.append("tests.cmd is empty; set tests.optional=true to skip tests")
     if not isinstance(tests.get("perf_blocks"), bool):
         errors.append("tests.perf_blocks must be a bool")
@@ -2538,6 +2542,13 @@ class Runner:
             self.status = "artifact_changed"
             self.reason = "worktree changed after review; refusing to commit/publish"
             return
+        if not self.cfg["git"]["commit_enabled"]:
+            self.phase = "complete"
+            self.status = "success"
+            self.reason = None
+            self.logger.event("git.commit_skipped", worktree=str(self.worktree))
+            self.save_state()
+            return
         commit_out, commit_err = self.commit_changes()
         if commit_err:
             self.status = "commit_failed"
@@ -2664,7 +2675,9 @@ class Runner:
                 attempt_model, attempt_effort, attempt_tier = pick_tier(
                     self.impl_tiers, attempt, self.model_slug, self.reasoning_effort
                 )
-                if attempt == first_attempt and first_session_id:
+                if attempt == first_attempt and first_session_id and (
+                    not reuse_same_model_only or last_impl_model in (None, attempt_model)
+                ):
                     session_id = first_session_id
                 elif reuse_on_retry and last_impl_thread_id and (
                     not reuse_same_model_only or last_impl_model == attempt_model
@@ -3135,15 +3148,74 @@ def cmd_doctor(args):
     return EXIT_OK
 
 
+def apply_model_overrides(cfg, args):
+    for phase, settings, model_key, model, effort in (
+        ("impl", cfg["model"], "preferred", args.model, args.effort),
+        ("review", cfg["review"], "model", args.review_model, args.review_effort),
+    ):
+        if model:
+            settings[model_key] = model
+        if effort:
+            settings["reasoning_effort"] = effort
+        for tier in cfg["routing"][f"{phase}_tiers"]:
+            if model:
+                tier["model"] = model
+            if effort:
+                tier["reasoning_effort"] = effort
+
+
+def cmd_audit(args):
+    cfg = load_config(args.profile, require_tests=False)
+    repo = Path(args.repo or cfg.get("repo") or ".").expanduser().resolve()
+    if not repo.is_dir():
+        raise HarnessError("invalid_repo", f"directory not found: {repo}", EXIT_PREFLIGHT)
+    cfg["_repo"] = str(repo)
+    codex_bin = cfg["codex_bin"]
+    check_auth(cfg, codex_bin)
+    models = fetch_catalog(cfg)
+    effort = args.effort or cfg["review"].get("reasoning_effort") or "medium"
+    model = choose_model(cfg, models, explicit=args.model or cfg["review"].get("model"), effort=effort)["slug"]
+    task = read_task_input(args.task_file, args.task_text, "task")
+    log_dir = Path(args.out).expanduser().resolve()
+    try:
+        log_dir.mkdir(parents=True, mode=0o700)
+    except FileExistsError as exc:
+        raise HarnessError("run_dir_exists", f"audit output already exists: {log_dir}", EXIT_PREFLIGHT) from exc
+    raw_path = log_dir / "codex-audit.jsonl"
+    timeout = min(cfg["review"]["timeout_seconds"], cfg["run"]["max_total_seconds"])
+    proc = run_capture(
+        [codex_bin, "exec", "--json", "--ignore-user-config", "--sandbox", "read-only",
+         "-c", 'approval_policy="never"', "-c", 'mcp_servers={}', "--model", model,
+         "-c", f'model_reasoning_effort="{effort}"', "--",
+         "Perform this audit with read-only operations. Do not edit files or run write-capable tools.\n\n" + task],
+        cwd=str(repo), timeout=timeout,
+    )
+    raw_path.write_text(proc["stdout"], encoding="utf-8")
+    (log_dir / "codex-audit.stderr").write_text(proc["stderr"], encoding="utf-8")
+    parsed = parse_codex_events(raw_path)
+    outcome, message, _ = classify_execution(proc, parsed)
+    result = {
+        "status": outcome, "reason": message, "phase": "audit", "model": model,
+        "reasoning_effort": effort, "session_id": parsed["thread_id"],
+        "usage": parsed["usage"] if parsed["has_turn_completed"] else None,
+        "raw_log": str(raw_path),
+    }
+    encoded = json.dumps(result, ensure_ascii=False, indent=2)
+    (log_dir / "audit-summary.json").write_text(encoded + "\n", encoding="utf-8")
+    print(encoded)
+    return EXIT_OK if outcome == "ok" else EXIT_GATE
+
+
 def cmd_validate(args):
-    cfg = load_config(args.profile)
+    cfg = load_config(args.profile, require_tests=False)
     repo = args.repo or cfg.get("repo") or "."
     cfg["_repo"] = repo
+    apply_model_overrides(cfg, args)
     # Resolve model without writing anything.
     models = fetch_catalog(cfg)
     impl_effort = cfg["model"].get("reasoning_effort") or "high"
     review_effort = cfg["review"].get("reasoning_effort") or impl_effort
-    chosen = choose_model(cfg, models, explicit=args.model, effort=impl_effort)
+    chosen = choose_model(cfg, models, explicit=cfg["model"].get("preferred"), effort=impl_effort)
     review_pref = cfg["review"].get("model")
     review_model = choose_model(cfg, models, explicit=review_pref, effort=review_effort) if review_pref else choose_model(cfg, models, explicit=chosen.get("slug"), effort=review_effort)
     routing_cfg = cfg.get("routing") or {}
@@ -3166,13 +3238,14 @@ def cmd_validate(args):
         "max_total_seconds": cfg["run"]["max_total_seconds"],
         "tests_cmd": cfg["tests"]["cmd"],
         "review_enabled": cfg["review"]["enabled"],
-        "pr_enabled": cfg["pr"]["enabled"],
+        "commit_enabled": cfg["git"]["commit_enabled"],
+        "pr_enabled": cfg["pr"]["enabled"] and cfg["git"]["commit_enabled"],
     }, ensure_ascii=False, indent=2))
     return EXIT_OK
 
 
 def cmd_run(args):
-    cfg = load_config(args.profile)
+    cfg = load_config(args.profile, require_tests=False)
     cfg["_repo"] = args.repo or cfg.get("repo") or os.getcwd()
     if args.runs_root:
         cfg["runs_root"] = args.runs_root
@@ -3202,20 +3275,16 @@ def cmd_run(args):
         task = read_task_input(args.task_file, args.task_text, "task")
         task_source = None
     acceptance = read_task_input(args.acceptance_file, args.acceptance_text, "acceptance", required=False)
-    if args.model:
-        cfg["model"]["preferred"] = args.model
-    if getattr(args, "effort", None):
-        cfg["model"]["reasoning_effort"] = args.effort
-    if getattr(args, "review_model", None):
-        cfg["review"]["model"] = args.review_model
-    if getattr(args, "review_effort", None):
-        cfg["review"]["reasoning_effort"] = args.review_effort
+    apply_model_overrides(cfg, args)
     if getattr(args, "reuse_session_on_retry", False):
         cfg.setdefault("routing", {})["reuse_session_on_retry"] = True
-    if args.no_pr:
+    if args.no_commit:
+        cfg["git"]["commit_enabled"] = False
+    if args.no_pr or not cfg["git"]["commit_enabled"]:
         cfg["pr"]["enabled"] = False
     if args.test_cmd:
         cfg["tests"]["cmd"] = args.test_cmd
+    validate_config(cfg)
 
     run_dir = Path(args.out).expanduser().resolve() if args.out else (
         Path(cfg["runs_root"]).expanduser().resolve() / (
@@ -3282,7 +3351,15 @@ def cmd_run(args):
 def cmd_resume(args):
     run_dir = resolve_run_dir(args)
     state = load_json(run_dir / "run.json")
-    cfg = load_config(state["profile"])
+    cfg = load_config(state["profile"], require_tests=False)
+    saved_config = state.get("config") or {}
+    for section in ("model", "review", "routing", "tests"):
+        cfg[section] = deep_merge(cfg[section], saved_config.get(section) or {})
+    validate_config(cfg)
+    if (saved_config.get("git") or {}).get("commit_enabled") is False:
+        cfg["git"]["commit_enabled"] = False
+    if not cfg["git"]["commit_enabled"] or (saved_config.get("pr") or {}).get("enabled") is False:
+        cfg["pr"]["enabled"] = False
     cfg["_repo"] = state.get("repo") or os.getcwd()
     runner = Runner(
         cfg,
@@ -3954,7 +4031,8 @@ def build_parser():
 
     validate = sub.add_parser("validate", help="validate a profile and resolve models without running")
     add_common(validate)
-    validate.add_argument("--model", default=None, help="explicit model slug (validated against catalog)")
+    for option in ("--model", "--effort", "--review-model", "--review-effort"):
+        validate.add_argument(option, default=None)
     validate.set_defaults(func=cmd_validate)
 
     run = sub.add_parser("run", help="run one task through the full lifecycle")
@@ -3972,6 +4050,7 @@ def build_parser():
     run.add_argument("--review-effort", default=None, help="override review.reasoning_effort")
     run.add_argument("--reuse-session-on-retry", action="store_true", help="reuse impl thread on retries within the same run")
     run.add_argument("--no-pr", action="store_true", help="disable PR creation for this run")
+    run.add_argument("--no-commit", action="store_true", help="retain reviewed changes in the worktree without committing or publishing")
     run.add_argument("--test-cmd", default=None, help="override tests.cmd (shell string)")
     run.add_argument("--dry-run", action="store_true", help="preflight and plan only")
     run.set_defaults(func=cmd_run)
@@ -3982,6 +4061,20 @@ def build_parser():
     resume.add_argument("--runs-root", default=None)
     resume.add_argument("--message", required=True, help="follow-up message to send to the implementation session")
     resume.set_defaults(func=cmd_resume)
+
+    audit = sub.add_parser("audit", help="run a standalone read-only Codex audit")
+    audit.add_argument("--profile", required=True)
+    audit.add_argument("--repo")
+    audit.add_argument("--out", required=True, help="new output directory for audit logs")
+    audit_task = audit.add_mutually_exclusive_group(required=True)
+    audit_task.add_argument("--task-file")
+    audit_task.add_argument("--task-text")
+    audit.add_argument("--model")
+    audit.add_argument("--effort")
+    audit.set_defaults(func=cmd_audit)
+
+    from harness_accounting import register_parser
+    register_parser(sub)
 
     list_ = sub.add_parser("list", help="list runs with usage and credit summary")
     list_.add_argument("--runs-root", default="~/codex-harness/runs")
@@ -4058,7 +4151,7 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if args.command in ("run", "resume", "batch"):
+        if args.command in ("run", "resume", "batch", "audit"):
             def handler(signum, frame):
                 raise Cancelled(signum)
             signal.signal(signal.SIGINT, handler)
