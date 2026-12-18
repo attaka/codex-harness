@@ -923,6 +923,470 @@ def compare_run_sets(baseline_entries, candidate_entries, pricing_cfg=None, base
     }
 
 
+_SESSION_DATE_RE = re.compile(r"/(20\d{2})/(\d{2})/(\d{2})/[^/]+\.jsonl$")
+
+
+def _normalize_usage_dict(raw):
+    raw = raw or {}
+    return {key: int(raw.get(key) or 0) for key in USAGE_KEYS}
+
+
+def _subagent_info(source):
+    if isinstance(source, dict) and "subagent" in source:
+        sub = source.get("subagent")
+        if isinstance(sub, dict):
+            if isinstance(sub.get("thread_spawn"), dict):
+                ts = sub["thread_spawn"]
+                return True, "thread_spawn", ts.get("parent_thread_id")
+            if "other" in sub:
+                return True, str(sub.get("other")), None
+            keys = list(sub.keys())
+            return True, str(keys[0]) if keys else "subagent", None
+        return True, str(sub or "subagent"), None
+    return False, None, None
+
+
+def parse_codex_session_file(path, pricing_cfg=None):
+    """Parse a Codex Desktop / CLI rollout-*.jsonl session log without reading prompt text."""
+    p = Path(path)
+    pricing = deep_merge(DEFAULT_CONFIG["pricing"], pricing_cfg or {})
+    unit = pricing.get("unit") or "credits"
+
+    session_id = p.stem
+    timestamp = ""
+    cwd = ""
+    originator = "unknown"
+    cli_version = ""
+    model_provider = ""
+    is_subagent = False
+    subagent_kind = None
+    parent_thread_id = None
+
+    turn_map = {}
+    turn_ids = set()
+    current_model = "unknown"
+    current_effort = "medium"
+
+    seen_response_ids = set()
+    primary_by_model = {}
+    primary_responses = 0
+
+    fallback_by_model = {}
+    fallback_responses = 0
+    prev_total_usage = None
+
+    with open(p, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if (
+                '"token_usage_record"' not in line
+                and '"turn_context"' not in line
+                and '"session_meta"' not in line
+                and '"token_count"' not in line
+            ):
+                continue
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rtype = rec.get("type")
+            payload = rec.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if not timestamp and isinstance(rec.get("timestamp"), str):
+                timestamp = rec["timestamp"]
+
+            if rtype == "session_meta":
+                if payload.get("id"):
+                    session_id = str(payload["id"])
+                if payload.get("timestamp"):
+                    timestamp = str(payload["timestamp"])
+                if payload.get("cwd"):
+                    cwd = str(payload["cwd"])
+                if payload.get("originator"):
+                    originator = str(payload["originator"])
+                if payload.get("cli_version"):
+                    cli_version = str(payload["cli_version"])
+                if payload.get("model_provider"):
+                    model_provider = str(payload["model_provider"])
+                is_subagent, subagent_kind, parent_thread_id = _subagent_info(payload.get("source"))
+            elif rtype == "turn_context":
+                if payload.get("cwd") and not cwd:
+                    cwd = str(payload["cwd"])
+                m = payload.get("model")
+                e = payload.get("effort") or payload.get("reasoning_effort")
+                if m:
+                    current_model = str(m)
+                if e:
+                    current_effort = str(e)
+                tid = payload.get("turn_id")
+                if tid:
+                    tid_s = str(tid)
+                    turn_ids.add(tid_s)
+                    turn_map[tid_s] = (current_model, current_effort)
+            elif rtype == "token_usage_record":
+                rid = payload.get("response_id")
+                if rid:
+                    rid_s = str(rid)
+                    if rid_s in seen_response_ids:
+                        continue
+                    seen_response_ids.add(rid_s)
+                u = _normalize_usage_dict(payload.get("usage"))
+                if not any(u.values()):
+                    continue
+                tid = payload.get("turn_id")
+                if tid:
+                    turn_ids.add(str(tid))
+                mapped_m, mapped_e = turn_map.get(str(tid), (None, None)) if tid else (None, None)
+                m = str(payload.get("model") or mapped_m or current_model or "unknown")
+                e = str(mapped_e or current_effort or "medium")
+                mk = f"{m}@{e}"
+                add_usage(primary_by_model.setdefault(mk, empty_usage()), u)
+                primary_responses += 1
+            elif rtype == "event_msg" and payload.get("type") == "token_count":
+                info = payload.get("info")
+                if not isinstance(info, dict):
+                    continue
+                tot_raw = info.get("total_token_usage")
+                last_raw = info.get("last_token_usage")
+                delta = None
+                if isinstance(tot_raw, dict):
+                    tot = _normalize_usage_dict(tot_raw)
+                    if prev_total_usage is None:
+                        last_u = _normalize_usage_dict(last_raw) if isinstance(last_raw, dict) else empty_usage()
+                        delta = last_u if any(last_u.values()) else tot
+                    elif tot != prev_total_usage:
+                        delta = subtract_usage(tot, prev_total_usage)
+                    prev_total_usage = tot
+                elif isinstance(last_raw, dict):
+                    delta = _normalize_usage_dict(last_raw)
+                if delta and any(delta.values()):
+                    mk = f"{current_model or 'unknown'}@{current_effort or 'medium'}"
+                    add_usage(fallback_by_model.setdefault(mk, empty_usage()), delta)
+                    fallback_responses += 1
+
+    if primary_responses > 0:
+        by_model_raw = primary_by_model
+        responses = primary_responses
+        usage_source = "token_usage_record"
+    elif fallback_responses > 0:
+        by_model_raw = fallback_by_model
+        responses = fallback_responses
+        usage_source = "token_count"
+    else:
+        by_model_raw = {}
+        responses = 0
+        usage_source = "none"
+
+    if not timestamp:
+        try:
+            timestamp = datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            timestamp = ""
+
+    date_str = timestamp[:10] if len(timestamp) >= 10 and timestamp[4:5] == "-" else ""
+    if not date_str:
+        m_date = _SESSION_DATE_RE.search(p.as_posix())
+        if m_date:
+            date_str = f"{m_date.group(1)}-{m_date.group(2)}-{m_date.group(3)}"
+
+    total_usage = empty_usage()
+    by_model = {}
+    total_credits = 0.0
+    cache_saved = 0.0
+    model_slugs = set()
+    primary_model = "unknown@medium"
+    primary_model_tokens = -1
+
+    for mk, u in sorted(by_model_raw.items()):
+        if "@" in mk:
+            m_slug, eff = mk.rsplit("@", 1)
+        else:
+            m_slug, eff = mk, "medium"
+        model_slugs.add(m_slug)
+        add_usage(total_usage, u)
+        c = calculate_cost(u, m_slug, eff, pricing)
+        tok = usage_total(u)
+        total_credits += c["credits"]
+        cache_saved += c["cache_saved_credits"]
+        by_model[mk] = {
+            "model": m_slug,
+            "effort": eff,
+            "usage": u,
+            "total_tokens": tok,
+            "cache_hit_rate": cache_hit_rate(u),
+            "credits": c["credits"],
+        }
+        if tok > primary_model_tokens:
+            primary_model_tokens = tok
+            primary_model = mk
+
+    if not by_model and current_model != "unknown":
+        primary_model = f"{current_model}@{current_effort}"
+        model_slugs.add(current_model)
+
+    return {
+        "path": str(p),
+        "session_id": session_id,
+        "timestamp": timestamp,
+        "date": date_str,
+        "cwd": cwd,
+        "project": Path(cwd).name if cwd else "",
+        "originator": originator,
+        "is_subagent": is_subagent,
+        "subagent_kind": subagent_kind,
+        "parent_thread_id": parent_thread_id,
+        "cli_version": cli_version,
+        "model_provider": model_provider,
+        "turns": len(turn_ids) if turn_ids else (1 if responses > 0 else 0),
+        "responses": responses,
+        "usage_source": usage_source,
+        "usage": total_usage,
+        "total_tokens": usage_total(total_usage),
+        "cache_hit_rate": cache_hit_rate(total_usage),
+        "reasoning_share": reasoning_share(total_usage),
+        "credits": round(total_credits, 6),
+        "cache_saved_credits": round(cache_saved, 6),
+        "unit": unit,
+        "models": sorted(model_slugs),
+        "model_efforts": sorted(by_model.keys()),
+        "primary_model": primary_model,
+        "by_model": by_model,
+    }
+
+
+def _date_outside_with_margin(dir_date, since, until):
+    """Fast path-date check with a 1-day margin for UTC/local boundary safety."""
+    try:
+        d = datetime.strptime(dir_date, "%Y-%m-%d").date()
+        if since:
+            s = datetime.strptime(since, "%Y-%m-%d").date()
+            if (s - d).days > 1:
+                return True
+        if until:
+            u = datetime.strptime(until, "%Y-%m-%d").date()
+            if (d - u).days > 1:
+                return True
+    except ValueError:
+        return False
+    return False
+
+
+def discover_codex_sessions(
+    *,
+    paths=None,
+    sessions_root="~/.codex/sessions",
+    since=None,
+    until=None,
+    originator=None,
+    model=None,
+    project=None,
+    include_subagents=True,
+    include_empty=False,
+    pricing_cfg=None,
+):
+    """Discover and parse Codex Desktop / CLI session JSONL files with optional filters."""
+    candidates = []
+    if paths:
+        for raw in paths:
+            p = Path(raw).expanduser().resolve()
+            if p.is_file():
+                candidates.append(p)
+            elif p.is_dir():
+                candidates.extend(sorted(p.rglob("*.jsonl")))
+            else:
+                raise HarnessError("sessions_not_found", f"session path not found: {p}", EXIT_PREFLIGHT)
+    else:
+        root = Path(sessions_root).expanduser().resolve()
+        if not root.is_dir():
+            return []
+        candidates.extend(sorted(root.rglob("*.jsonl")))
+
+    orig_q = originator.lower() if originator else None
+    model_q = model.lower() if model else None
+    proj_q = project.lower() if project else None
+
+    sessions = []
+    seen = set()
+    for fp in candidates:
+        key = str(fp)
+        if key in seen:
+            continue
+        seen.add(key)
+        if since or until:
+            m_date = _SESSION_DATE_RE.search(fp.as_posix())
+            if m_date:
+                dir_date = f"{m_date.group(1)}-{m_date.group(2)}-{m_date.group(3)}"
+                if _date_outside_with_margin(dir_date, since, until):
+                    continue
+        try:
+            sess = parse_codex_session_file(fp, pricing_cfg=pricing_cfg)
+        except Exception:
+            continue
+        if not include_empty and sess["total_tokens"] <= 0:
+            continue
+        if not include_subagents and sess["is_subagent"]:
+            continue
+        if since and (not sess["date"] or sess["date"] < since):
+            continue
+        if until and (not sess["date"] or sess["date"] > until):
+            continue
+        if orig_q and orig_q not in (sess["originator"] or "").lower():
+            continue
+        if proj_q and proj_q not in (sess["cwd"] or "").lower() and proj_q not in (sess["project"] or "").lower():
+            continue
+        if model_q:
+            haystack = [m.lower() for m in (sess["models"] + sess["model_efforts"])]
+            if not any(model_q in item for item in haystack):
+                continue
+        sessions.append(sess)
+
+    sessions.sort(key=lambda s: (s.get("timestamp") or "", s.get("session_id") or ""), reverse=True)
+    return sessions
+
+
+def aggregate_codex_sessions(sessions, pricing_cfg=None):
+    pricing = deep_merge(DEFAULT_CONFIG["pricing"], pricing_cfg or {})
+    unit = pricing.get("unit") or "credits"
+    count = len(sessions)
+    subagent_count = 0
+    total_turns = 0
+    total_responses = 0
+    usage_sum = empty_usage()
+    total_credits = 0.0
+    cache_saved = 0.0
+
+    by_model_usage = {}
+    by_model_credits = {}
+    by_model_sessions = {}
+    by_day = {}
+    by_originator = {}
+
+    for s in sessions:
+        unit = s.get("unit") or unit
+        if s.get("is_subagent"):
+            subagent_count += 1
+        total_turns += int(s.get("turns") or 0)
+        total_responses += int(s.get("responses") or 0)
+        add_usage(usage_sum, s.get("usage") or {})
+        total_credits += float(s.get("credits") or 0.0)
+        cache_saved += float(s.get("cache_saved_credits") or 0.0)
+
+        for mk, info in (s.get("by_model") or {}).items():
+            add_usage(by_model_usage.setdefault(mk, empty_usage()), info.get("usage") or {})
+            by_model_credits[mk] = round(by_model_credits.get(mk, 0.0) + float(info.get("credits") or 0.0), 6)
+            by_model_sessions[mk] = by_model_sessions.get(mk, 0) + 1
+
+        day = s.get("date") or "unknown"
+        d_bucket = by_day.setdefault(day, {"sessions": 0, "turns": 0, "responses": 0, "usage": empty_usage(), "credits": 0.0})
+        d_bucket["sessions"] += 1
+        d_bucket["turns"] += int(s.get("turns") or 0)
+        d_bucket["responses"] += int(s.get("responses") or 0)
+        add_usage(d_bucket["usage"], s.get("usage") or {})
+        d_bucket["credits"] = round(d_bucket["credits"] + float(s.get("credits") or 0.0), 6)
+
+        orig = s.get("originator") or "unknown"
+        o_bucket = by_originator.setdefault(orig, {"sessions": 0, "turns": 0, "responses": 0, "usage": empty_usage(), "credits": 0.0})
+        o_bucket["sessions"] += 1
+        o_bucket["turns"] += int(s.get("turns") or 0)
+        o_bucket["responses"] += int(s.get("responses") or 0)
+        add_usage(o_bucket["usage"], s.get("usage") or {})
+        o_bucket["credits"] = round(o_bucket["credits"] + float(s.get("credits") or 0.0), 6)
+
+    total_tokens = usage_total(usage_sum)
+    total_credits = round(total_credits, 6)
+
+    by_model_out = {}
+    for mk, u in sorted(by_model_usage.items(), key=lambda kv: (-by_model_credits.get(kv[0], 0.0), kv[0])):
+        tok = usage_total(u)
+        cr = by_model_credits.get(mk, 0.0)
+        by_model_out[mk] = {
+            "sessions": by_model_sessions.get(mk, 0),
+            "total_tokens": tok,
+            "token_share": round(tok / total_tokens, 4) if total_tokens > 0 else 0.0,
+            "cache_hit_rate": cache_hit_rate(u),
+            "credits": cr,
+            "credit_share": round(cr / total_credits, 4) if total_credits > 0 else 0.0,
+        }
+
+    by_day_out = {}
+    for day, b in sorted(by_day.items(), reverse=True):
+        by_day_out[day] = {
+            "sessions": b["sessions"],
+            "turns": b["turns"],
+            "responses": b["responses"],
+            "total_tokens": usage_total(b["usage"]),
+            "cache_hit_rate": cache_hit_rate(b["usage"]),
+            "credits": b["credits"],
+        }
+
+    by_originator_out = {}
+    for orig, b in sorted(by_originator.items(), key=lambda kv: (-kv[1]["credits"], kv[0])):
+        by_originator_out[orig] = {
+            "sessions": b["sessions"],
+            "turns": b["turns"],
+            "responses": b["responses"],
+            "total_tokens": usage_total(b["usage"]),
+            "cache_hit_rate": cache_hit_rate(b["usage"]),
+            "credits": b["credits"],
+        }
+
+    return {
+        "unit": unit,
+        "sessions": count,
+        "subagent_sessions": subagent_count,
+        "turns": total_turns,
+        "responses": total_responses,
+        "avg_turns_per_session": round(total_turns / count, 2) if count > 0 else 0.0,
+        "total_tokens": total_tokens,
+        "avg_tokens_per_session": round(total_tokens / count, 2) if count > 0 else 0.0,
+        "avg_tokens_per_turn": round(total_tokens / total_turns, 2) if total_turns > 0 else 0.0,
+        "input_tokens": usage_sum["input_tokens"],
+        "uncached_input_tokens": max(0, usage_sum["input_tokens"] - usage_sum["cached_input_tokens"]),
+        "cached_input_tokens": usage_sum["cached_input_tokens"],
+        "output_tokens": usage_sum["output_tokens"],
+        "reasoning_output_tokens": usage_sum["reasoning_output_tokens"],
+        "cache_hit_rate": cache_hit_rate(usage_sum),
+        "reasoning_share": reasoning_share(usage_sum),
+        "total_credits": total_credits,
+        "avg_credits_per_session": round(total_credits / count, 6) if count > 0 else 0.0,
+        "avg_credits_per_turn": round(total_credits / total_turns, 6) if total_turns > 0 else 0.0,
+        "cache_saved_credits": round(cache_saved, 6),
+        "by_model": by_model_out,
+        "by_day": by_day_out,
+        "by_originator": by_originator_out,
+    }
+
+
+def compare_codex_sessions(baseline_sessions, candidate_sessions, pricing_cfg=None, baseline_label="baseline", candidate_label="candidate"):
+    base = aggregate_codex_sessions(baseline_sessions, pricing_cfg=pricing_cfg)
+    cand = aggregate_codex_sessions(candidate_sessions, pricing_cfg=pricing_cfg)
+    delta = {
+        "sessions_delta": cand["sessions"] - base["sessions"],
+        "avg_turns_per_session_delta": round(cand["avg_turns_per_session"] - base["avg_turns_per_session"], 2),
+        "total_tokens_saved_pct": _pct_saved(base["total_tokens"], cand["total_tokens"]),
+        "avg_tokens_per_session_saved_pct": _pct_saved(base["avg_tokens_per_session"], cand["avg_tokens_per_session"]),
+        "avg_tokens_per_turn_saved_pct": _pct_saved(base["avg_tokens_per_turn"], cand["avg_tokens_per_turn"]),
+        "total_credits_saved_pct": _pct_saved(base["total_credits"], cand["total_credits"]),
+        "avg_credits_per_session_saved_pct": _pct_saved(base["avg_credits_per_session"], cand["avg_credits_per_session"]),
+        "avg_credits_per_turn_saved_pct": _pct_saved(base["avg_credits_per_turn"], cand["avg_credits_per_turn"]),
+        "cache_hit_rate_pp": round((cand["cache_hit_rate"] - base["cache_hit_rate"]) * 100.0, 2),
+        "reasoning_share_pp": round((cand["reasoning_share"] - base["reasoning_share"]) * 100.0, 2),
+    }
+    return {
+        "unit": cand["unit"] if cand["sessions"] else base["unit"],
+        "baseline_label": baseline_label,
+        "candidate_label": candidate_label,
+        "baseline": base,
+        "candidate": cand,
+        "delta": delta,
+    }
+
+
 class Logger:
     def __init__(self, path):
         self.path = Path(path)
@@ -3177,6 +3641,188 @@ def cmd_compare(args):
     return EXIT_OK
 
 
+def cmd_sessions(args):
+    pricing_override = load_pricing_override(getattr(args, "pricing", None))
+    sessions = discover_codex_sessions(
+        paths=getattr(args, "path", None),
+        sessions_root=args.sessions_root,
+        since=args.since,
+        until=args.until,
+        originator=args.originator,
+        model=args.model,
+        project=args.project,
+        include_subagents=not getattr(args, "no_subagents", False),
+        include_empty=getattr(args, "include_empty", False),
+        pricing_cfg=pricing_override,
+    )
+    agg = aggregate_codex_sessions(sessions, pricing_cfg=pricing_override)
+    fmt = args.format or "table"
+    group_by = args.group_by or "session"
+    limit = int(getattr(args, "limit", 50) or 0)
+    shown_sessions = sessions[:limit] if limit > 0 else sessions
+
+    if fmt == "json":
+        print(json.dumps({
+            "summary": agg,
+            "group_by": group_by,
+            "sessions": shown_sessions if group_by == "session" else [],
+        }, ensure_ascii=False, indent=2))
+        return EXIT_OK
+
+    unit = agg["unit"]
+    if group_by == "model":
+        headers = ["model@effort", "sessions", "total_tokens", "tok_share", "cache_hit%", unit, f"{unit}_share"]
+        rows = [
+            [
+                mk,
+                info["sessions"],
+                info["total_tokens"],
+                f"{info['token_share'] * 100:.1f}%",
+                f"{info['cache_hit_rate'] * 100:.1f}%",
+                f"{info['credits']:.4f}",
+                f"{info['credit_share'] * 100:.1f}%",
+            ]
+            for mk, info in agg["by_model"].items()
+        ]
+    elif group_by == "day":
+        headers = ["date", "sessions", "turns", "responses", "total_tokens", "cache_hit%", unit]
+        rows = [
+            [
+                day,
+                info["sessions"],
+                info["turns"],
+                info["responses"],
+                info["total_tokens"],
+                f"{info['cache_hit_rate'] * 100:.1f}%",
+                f"{info['credits']:.4f}",
+            ]
+            for day, info in agg["by_day"].items()
+        ]
+    elif group_by == "originator":
+        headers = ["originator", "sessions", "turns", "responses", "total_tokens", "cache_hit%", unit]
+        rows = [
+            [
+                orig,
+                info["sessions"],
+                info["turns"],
+                info["responses"],
+                info["total_tokens"],
+                f"{info['cache_hit_rate'] * 100:.1f}%",
+                f"{info['credits']:.4f}",
+            ]
+            for orig, info in agg["by_originator"].items()
+        ]
+    else:
+        headers = ["date", "session_id", "originator", "kind", "project", "primary_model", "turns", "total_tokens", "cache_hit%", unit]
+        rows = [
+            [
+                s["date"] or "",
+                s["session_id"][:12],
+                s["originator"],
+                f"sub:{s['subagent_kind']}" if s["is_subagent"] else "main",
+                s["project"] or "-",
+                s["primary_model"],
+                s["turns"],
+                s["total_tokens"],
+                f"{s['cache_hit_rate'] * 100:.1f}%",
+                f"{s['credits']:.4f}",
+            ]
+            for s in shown_sessions
+        ]
+
+    if fmt == "csv":
+        print(format_csv(headers, rows))
+        return EXIT_OK
+
+    print(
+        f"Sessions: {agg['sessions']} (subagents={agg['subagent_sessions']}) | "
+        f"Turns: {agg['turns']} | Responses: {agg['responses']} | "
+        f"Tokens: {agg['total_tokens']} | {unit}: {agg['total_credits']:.4f} "
+        f"(cache_hit={agg['cache_hit_rate'] * 100:.1f}%, cache_saved={agg['cache_saved_credits']:.4f})"
+    )
+    if rows:
+        print("")
+        print(format_table(headers, rows))
+    else:
+        print("(no matching sessions)")
+    return EXIT_OK
+
+
+def cmd_compare_sessions(args):
+    pricing_override = load_pricing_override(getattr(args, "pricing", None))
+    base_orig = args.baseline_originator if args.baseline_originator is not None else args.originator
+    cand_orig = args.candidate_originator if args.candidate_originator is not None else args.originator
+    include_subagents = not getattr(args, "no_subagents", False)
+
+    base_sessions = discover_codex_sessions(
+        paths=args.baseline_path,
+        sessions_root=args.sessions_root,
+        since=args.baseline_since,
+        until=args.baseline_until,
+        originator=base_orig,
+        model=args.baseline_model,
+        project=args.project,
+        include_subagents=include_subagents,
+        include_empty=False,
+        pricing_cfg=pricing_override,
+    )
+    cand_sessions = discover_codex_sessions(
+        paths=args.candidate_path,
+        sessions_root=args.sessions_root,
+        since=args.candidate_since,
+        until=args.candidate_until,
+        originator=cand_orig,
+        model=args.candidate_model,
+        project=args.project,
+        include_subagents=include_subagents,
+        include_empty=False,
+        pricing_cfg=pricing_override,
+    )
+    if not base_sessions:
+        raise HarnessError("no_baseline_sessions", "no matching sessions found for baseline", EXIT_PREFLIGHT)
+    if not cand_sessions:
+        raise HarnessError("no_candidate_sessions", "no matching sessions found for candidate", EXIT_PREFLIGHT)
+
+    result = compare_codex_sessions(
+        base_sessions,
+        cand_sessions,
+        pricing_cfg=pricing_override,
+        baseline_label=args.baseline_label,
+        candidate_label=args.candidate_label,
+    )
+    fmt = args.format or "table"
+    if fmt == "json":
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return EXIT_OK
+
+    def fmt_pct(val):
+        return "n/a" if val is None else f"{val:+.2f}%"
+
+    b = result["baseline"]
+    c = result["candidate"]
+    d = result["delta"]
+    unit = result["unit"]
+    headers = ["metric", result["baseline_label"], result["candidate_label"], "savings / delta"]
+    rows = [
+        ["sessions (subagents)", f"{b['sessions']} ({b['subagent_sessions']})", f"{c['sessions']} ({c['subagent_sessions']})", f"{d['sessions_delta']:+d}"],
+        ["avg_turns/session", f"{b['avg_turns_per_session']:.2f}", f"{c['avg_turns_per_session']:.2f}", f"{d['avg_turns_per_session_delta']:+.2f}"],
+        ["total_tokens", str(b["total_tokens"]), str(c["total_tokens"]), fmt_pct(d["total_tokens_saved_pct"])],
+        ["avg_tokens/session", f"{b['avg_tokens_per_session']:.1f}", f"{c['avg_tokens_per_session']:.1f}", fmt_pct(d["avg_tokens_per_session_saved_pct"])],
+        ["avg_tokens/turn", f"{b['avg_tokens_per_turn']:.1f}", f"{c['avg_tokens_per_turn']:.1f}", fmt_pct(d["avg_tokens_per_turn_saved_pct"])],
+        [f"total_{unit}", f"{b['total_credits']:.4f}", f"{c['total_credits']:.4f}", fmt_pct(d["total_credits_saved_pct"])],
+        [f"avg_{unit}/session", f"{b['avg_credits_per_session']:.4f}", f"{c['avg_credits_per_session']:.4f}", fmt_pct(d["avg_credits_per_session_saved_pct"])],
+        [f"avg_{unit}/turn", f"{b['avg_credits_per_turn']:.4f}", f"{c['avg_credits_per_turn']:.4f}", fmt_pct(d["avg_credits_per_turn_saved_pct"])],
+        ["cache_hit_rate", f"{b['cache_hit_rate'] * 100:.1f}%", f"{c['cache_hit_rate'] * 100:.1f}%", f"{d['cache_hit_rate_pp']:+.2f} pp"],
+        ["reasoning_share", f"{b['reasoning_share'] * 100:.1f}%", f"{c['reasoning_share'] * 100:.1f}%", f"{d['reasoning_share_pp']:+.2f} pp"],
+        [f"cache_saved_{unit}", f"{b['cache_saved_credits']:.4f}", f"{c['cache_saved_credits']:.4f}", f"{c['cache_saved_credits'] - b['cache_saved_credits']:+.4f}"],
+    ]
+    if fmt == "csv":
+        print(format_csv(headers, rows))
+        return EXIT_OK
+    print(format_table(headers, rows))
+    return EXIT_OK
+
+
 def cmd_batch(args):
     jobs = load_json(args.jobs)
     if not isinstance(jobs, list) or not jobs:
@@ -3360,6 +4006,43 @@ def build_parser():
     compare.add_argument("--pricing", default=None, help="shared pricing JSON file to score both sides equally")
     compare.add_argument("--format", choices=["table", "json", "csv"], default="table")
     compare.set_defaults(func=cmd_compare)
+
+    sessions = sub.add_parser("sessions", help="summarize Codex Desktop / CLI session logs (~/.codex/sessions)")
+    sessions.add_argument("--sessions-root", default="~/.codex/sessions", help="root directory of Codex session logs")
+    sessions.add_argument("--path", nargs="+", default=None, help="explicit session .jsonl file(s) or directory(ies)")
+    sessions.add_argument("--since", default=None, help="include sessions on or after YYYY-MM-DD")
+    sessions.add_argument("--until", default=None, help="include sessions on or before YYYY-MM-DD")
+    sessions.add_argument("--originator", default=None, help="filter by originator substring (e.g. 'Codex Desktop')")
+    sessions.add_argument("--model", default=None, help="filter by model or model@effort substring")
+    sessions.add_argument("--project", default=None, help="filter by project name or cwd substring")
+    sessions.add_argument("--no-subagents", action="store_true", help="exclude subagent/child sessions")
+    sessions.add_argument("--include-empty", action="store_true", help="include 0-token sessions (e.g. guardian)")
+    sessions.add_argument("--group-by", choices=["session", "model", "day", "originator"], default="session")
+    sessions.add_argument("--pricing", default=None, help="override pricing JSON file for credit estimation")
+    sessions.add_argument("--format", choices=["table", "json", "csv"], default="table")
+    sessions.add_argument("--limit", type=int, default=50, help="max rows for session listing (0=unlimited)")
+    sessions.set_defaults(func=cmd_sessions)
+
+    cmp_sess = sub.add_parser("compare-sessions", help="objectively compare Codex Desktop / CLI sessions (before/after or model A/B)")
+    cmp_sess.add_argument("--sessions-root", default="~/.codex/sessions", help="root directory of Codex session logs")
+    cmp_sess.add_argument("--baseline-path", nargs="+", default=None, help="explicit baseline session file(s) or dir(s)")
+    cmp_sess.add_argument("--candidate-path", nargs="+", default=None, help="explicit candidate session file(s) or dir(s)")
+    cmp_sess.add_argument("--baseline-since", default=None, help="baseline start date YYYY-MM-DD")
+    cmp_sess.add_argument("--baseline-until", default=None, help="baseline end date YYYY-MM-DD")
+    cmp_sess.add_argument("--candidate-since", default=None, help="candidate start date YYYY-MM-DD")
+    cmp_sess.add_argument("--candidate-until", default=None, help="candidate end date YYYY-MM-DD")
+    cmp_sess.add_argument("--baseline-model", default=None, help="filter baseline by model or model@effort")
+    cmp_sess.add_argument("--candidate-model", default=None, help="filter candidate by model or model@effort")
+    cmp_sess.add_argument("--baseline-originator", default=None, help="override originator filter for baseline")
+    cmp_sess.add_argument("--candidate-originator", default=None, help="override originator filter for candidate")
+    cmp_sess.add_argument("--baseline-label", default="baseline")
+    cmp_sess.add_argument("--candidate-label", default="candidate")
+    cmp_sess.add_argument("--originator", default=None, help="shared originator filter for both sides")
+    cmp_sess.add_argument("--project", default=None, help="shared project/cwd filter for both sides")
+    cmp_sess.add_argument("--no-subagents", action="store_true", help="exclude subagent/child sessions")
+    cmp_sess.add_argument("--pricing", default=None, help="shared pricing JSON file to score both sides equally")
+    cmp_sess.add_argument("--format", choices=["table", "json", "csv"], default="table")
+    cmp_sess.set_defaults(func=cmd_compare_sessions)
 
     batch = sub.add_parser("batch", help="run multiple tasks in parallel worktrees")
     batch.add_argument("--profile", required=True)

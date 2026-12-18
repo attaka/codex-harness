@@ -1565,5 +1565,405 @@ class TestPhase4CostAndRouting(HarnessTestCase):
         self.assertIn("t1", cmp_table.stdout)
 
 
+class TestCodexDesktopSessions(HarnessTestCase):
+    def _write_jsonl(self, rel_path, records):
+        p = self.tmp / "codex_sessions" / rel_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as fh:
+            for rec in records:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return p
+
+    def _pricing_file(self):
+        path = self.tmp / "session-pricing.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "unit": "credits",
+                    "default_rates_per_1m": {
+                        "input": 10.0,
+                        "cached_input": 1.0,
+                        "cache_write_input": 12.5,
+                        "output": 40.0,
+                        "reasoning_output": 0.0,
+                    },
+                    "effort_multipliers": {
+                        "low": 0.8,
+                        "medium": 1.0,
+                        "high": 1.2,
+                        "xhigh": 1.5,
+                    },
+                    "models": {
+                        "gpt-pro": {"multiplier": 1.0},
+                        "gpt-mini": {"multiplier": 0.25},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return str(path)
+
+    def _build_fixture_sessions(self):
+        # 1) Main Codex Desktop session with mid-session model/effort switch + duplicate response_id
+        self._write_jsonl(
+            "2026/12/17/rollout-2026-12-17T10-00-00-s1.jsonl",
+            [
+                {
+                    "timestamp": "2026-12-17T10:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "sess-desktop-before",
+                        "timestamp": "2026-12-17T10:00:00Z",
+                        "cwd": "/Users/test/proj-alpha",
+                        "originator": "Codex Desktop",
+                        "source": "vscode",
+                        "cli_version": "0.179.0",
+                        "model_provider": "openai",
+                    },
+                },
+                {
+                    "timestamp": "2026-12-17T10:00:01Z",
+                    "type": "turn_context",
+                    "payload": {"turn_id": "turn-1", "model": "gpt-pro", "effort": "high"},
+                },
+                {
+                    "timestamp": "2026-12-17T10:00:05Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "turn-1",
+                        "response_id": "resp-1",
+                        "model": "gpt-pro",
+                        "usage": {
+                            "input_tokens": 10000,
+                            "cached_input_tokens": 2000,
+                            "cache_write_input_tokens": 0,
+                            "output_tokens": 2000,
+                            "reasoning_output_tokens": 500,
+                        },
+                    },
+                },
+                # Duplicate response_id should be ignored
+                {
+                    "timestamp": "2026-12-17T10:00:06Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "turn-1",
+                        "response_id": "resp-1",
+                        "model": "gpt-pro",
+                        "usage": {
+                            "input_tokens": 10000,
+                            "cached_input_tokens": 2000,
+                            "cache_write_input_tokens": 0,
+                            "output_tokens": 2000,
+                            "reasoning_output_tokens": 500,
+                        },
+                    },
+                },
+                {
+                    "timestamp": "2026-12-17T10:01:00Z",
+                    "type": "turn_context",
+                    "payload": {"turn_id": "turn-2", "model": "gpt-pro", "effort": "high"},
+                },
+                {
+                    "timestamp": "2026-12-17T10:01:10Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "turn-2",
+                        "response_id": "resp-2",
+                        "model": "gpt-pro",
+                        "usage": {
+                            "input_tokens": 10000,
+                            "cached_input_tokens": 4000,
+                            "cache_write_input_tokens": 0,
+                            "output_tokens": 2000,
+                            "reasoning_output_tokens": 500,
+                        },
+                    },
+                },
+            ],
+        )
+
+        # 2) Subagent session on 2026-12-17
+        self._write_jsonl(
+            "2026/12/17/rollout-2026-12-17T10-02-00-sub.jsonl",
+            [
+                {
+                    "timestamp": "2026-12-17T10:02:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "sess-subagent-1",
+                        "timestamp": "2026-12-17T10:02:00Z",
+                        "cwd": "/Users/test/proj-alpha",
+                        "originator": "Codex Desktop",
+                        "source": {"subagent": {"thread_spawn": {"parent_thread_id": "sess-desktop-before", "depth": 1}}},
+                    },
+                },
+                {
+                    "timestamp": "2026-12-17T10:02:01Z",
+                    "type": "turn_context",
+                    "payload": {"turn_id": "sub-t1", "model": "gpt-mini", "effort": "low"},
+                },
+                {
+                    "timestamp": "2026-12-17T10:02:05Z",
+                    "type": "token_usage_record",
+                    "payload": {
+                        "turn_id": "sub-t1",
+                        "response_id": "sub-r1",
+                        "model": "gpt-mini",
+                        "usage": {
+                            "input_tokens": 4000,
+                            "cached_input_tokens": 2000,
+                            "cache_write_input_tokens": 0,
+                            "output_tokens": 500,
+                            "reasoning_output_tokens": 100,
+                        },
+                    },
+                },
+            ],
+        )
+
+        # 3) Empty guardian session (should be skipped unless --include-empty)
+        self._write_jsonl(
+            "2026/12/17/rollout-2026-12-17T10-03-00-guardian.jsonl",
+            [
+                {
+                    "timestamp": "2026-12-17T10:03:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "sess-guardian-empty",
+                        "timestamp": "2026-12-17T10:03:00Z",
+                        "cwd": "/Users/test/proj-alpha",
+                        "originator": "Codex Desktop",
+                        "source": {"subagent": {"other": "guardian"}},
+                    },
+                },
+            ],
+        )
+
+        # 4) After-optimization session on 2026-12-18 using legacy event_msg token_count fallback
+        self._write_jsonl(
+            "2026/12/18/rollout-2026-12-18T11-00-00-s2.jsonl",
+            [
+                {
+                    "timestamp": "2026-12-18T11:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "sess-desktop-after",
+                        "timestamp": "2026-12-18T11:00:00Z",
+                        "cwd": "/Users/test/proj-alpha",
+                        "originator": "Codex Desktop",
+                        "source": "vscode",
+                    },
+                },
+                {
+                    "timestamp": "2026-12-18T11:00:01Z",
+                    "type": "turn_context",
+                    "payload": {"turn_id": "t-after-1", "model": "gpt-mini", "effort": "low"},
+                },
+                {
+                    "timestamp": "2026-12-18T11:00:05Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 10000,
+                                "cached_input_tokens": 8000,
+                                "output_tokens": 2000,
+                                "reasoning_output_tokens": 200,
+                            },
+                            "last_token_usage": {
+                                "input_tokens": 10000,
+                                "cached_input_tokens": 8000,
+                                "output_tokens": 2000,
+                                "reasoning_output_tokens": 200,
+                            },
+                        },
+                    },
+                },
+                # Duplicate cumulative snapshot should not double count
+                {
+                    "timestamp": "2026-12-18T11:00:06Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 10000,
+                                "cached_input_tokens": 8000,
+                                "output_tokens": 2000,
+                                "reasoning_output_tokens": 200,
+                            },
+                        },
+                    },
+                },
+            ],
+        )
+        return self.tmp / "codex_sessions"
+
+    def test_sessions_parsing_filtering_and_grouping(self):
+        root = self._build_fixture_sessions()
+        pricing = self._pricing_file()
+
+        # Default skips empty guardian session -> 3 sessions (2 main + 1 subagent)
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(HARNESS),
+                "sessions",
+                "--sessions-root",
+                str(root),
+                "--pricing",
+                pricing,
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=self._base_env(),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["summary"]["sessions"], 3)
+        self.assertEqual(data["summary"]["subagent_sessions"], 1)
+        # s1: 24000, sub: 4500, s2: 12000 -> total 40500
+        self.assertEqual(data["summary"]["total_tokens"], 40500)
+        self.assertIn("gpt-pro@high", data["summary"]["by_model"])
+        self.assertIn("gpt-mini@low", data["summary"]["by_model"])
+
+        # --no-subagents excludes subagent -> 2 sessions
+        res_no_sub = subprocess.run(
+            [
+                sys.executable,
+                str(HARNESS),
+                "sessions",
+                "--sessions-root",
+                str(root),
+                "--no-subagents",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=self._base_env(),
+        )
+        self.assertEqual(res_no_sub.returncode, 0, res_no_sub.stderr)
+        no_sub = json.loads(res_no_sub.stdout)
+        self.assertEqual(no_sub["summary"]["sessions"], 2)
+        self.assertEqual(no_sub["summary"]["subagent_sessions"], 0)
+        sources = {s["session_id"]: s["usage_source"] for s in no_sub["sessions"]}
+        self.assertEqual(sources["sess-desktop-before"], "token_usage_record")
+        self.assertEqual(sources["sess-desktop-after"], "token_count")
+
+        # --include-empty includes guardian -> 4 sessions
+        res_inc = subprocess.run(
+            [
+                sys.executable,
+                str(HARNESS),
+                "sessions",
+                "--sessions-root",
+                str(root),
+                "--include-empty",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=self._base_env(),
+        )
+        self.assertEqual(res_inc.returncode, 0, res_inc.stderr)
+        self.assertEqual(json.loads(res_inc.stdout)["summary"]["sessions"], 4)
+
+        # --group-by model table & csv
+        for group_by in ("model", "day", "originator"):
+            tbl = subprocess.run(
+                [
+                    sys.executable,
+                    str(HARNESS),
+                    "sessions",
+                    "--sessions-root",
+                    str(root),
+                    "--group-by",
+                    group_by,
+                    "--format",
+                    "table",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=self._base_env(),
+            )
+            self.assertEqual(tbl.returncode, 0, tbl.stderr)
+            self.assertIn("40500", tbl.stdout)
+
+    def test_compare_sessions_date_window_and_model_ab(self):
+        root = self._build_fixture_sessions()
+        pricing = self._pricing_file()
+
+        cmp_res = subprocess.run(
+            [
+                sys.executable,
+                str(HARNESS),
+                "compare-sessions",
+                "--sessions-root",
+                str(root),
+                "--no-subagents",
+                "--baseline-until",
+                "2026-12-17",
+                "--candidate-since",
+                "2026-12-18",
+                "--baseline-label",
+                "before-pro",
+                "--candidate-label",
+                "after-mini",
+                "--pricing",
+                pricing,
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=self._base_env(),
+        )
+        self.assertEqual(cmp_res.returncode, 0, cmp_res.stderr)
+        data = json.loads(cmp_res.stdout)
+        self.assertEqual(data["baseline"]["sessions"], 1)
+        self.assertEqual(data["candidate"]["sessions"], 1)
+        # Baseline: 2 turns, 24000 tok (12000/turn); Candidate: 1 turn, 12000 tok (12000/turn)
+        self.assertAlmostEqual(data["delta"]["avg_tokens_per_session_saved_pct"], 50.0, places=1)
+        self.assertGreater(data["delta"]["avg_credits_per_turn_saved_pct"], 80.0)
+        self.assertGreater(data["delta"]["cache_hit_rate_pp"], 40.0)
+
+        # Table output check
+        cmp_tbl = subprocess.run(
+            [
+                sys.executable,
+                str(HARNESS),
+                "compare-sessions",
+                "--sessions-root",
+                str(root),
+                "--no-subagents",
+                "--baseline-model",
+                "gpt-pro",
+                "--candidate-model",
+                "gpt-mini",
+                "--pricing",
+                pricing,
+                "--format",
+                "table",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=self._base_env(),
+        )
+        self.assertEqual(cmp_tbl.returncode, 0, cmp_tbl.stderr)
+        self.assertIn("avg_credits/turn", cmp_tbl.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
