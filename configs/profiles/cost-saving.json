@@ -1,0 +1,85 @@
+{
+  "schema": "codex-harness/v1",
+  "repo": null,
+  "runs_root": "~/codex-harness/runs",
+  "codex_bin": "codex",
+  "auth": {
+    "require_chatgpt": true,
+    "allow_api_billing_explicit": false
+  },
+  "model": {
+    "preferred": null,
+    "provider": "chatgpt",
+    "reasoning_effort": "medium",
+    "require_visible": true,
+    "require_api_support": true
+  },
+  "run": {
+    "max_attempts": 3,
+    "attempt_timeout_seconds": 1800,
+    "max_total_seconds": 7200,
+    "max_total_tokens": null,
+    "max_credits": null,
+    "max_rate_limit_retries": 3,
+    "review_retries": 1
+  },
+  "routing": {
+    "impl_tiers": [
+      {"model": null, "reasoning_effort": "low"},
+      {"model": null, "reasoning_effort": "medium"},
+      {"model": null, "reasoning_effort": "high"}
+    ],
+    "review_tiers": [
+      {"model": null, "reasoning_effort": "low"},
+      {"model": null, "reasoning_effort": "medium"}
+    ],
+    "reuse_session_on_retry": true,
+    "reuse_session_same_model_only": true
+  },
+  "pricing": {
+    "unit": "credits",
+    "default_rates_per_1m": {
+      "input": 1.0,
+      "cached_input": 0.1,
+      "cache_write_input": 1.25,
+      "output": 4.0,
+      "reasoning_output": 0.0
+    },
+    "effort_multipliers": {
+      "low": 0.85,
+      "medium": 1.0,
+      "high": 1.15,
+      "xhigh": 1.35
+    },
+    "models": {}
+  },
+  "git": {
+    "base_branch": "main",
+    "branch_prefix": "codex-harness/",
+    "commit_message": "codex-harness: {task_slug}"
+  },
+  "tests": {
+    "cmd": [],
+    "optional": true,
+    "regression_cmd": [],
+    "regression_timeout_seconds": 1800,
+    "perf_cmd": [],
+    "perf_timeout_seconds": 1800,
+    "perf_blocks": false
+  },
+  "review": {
+    "enabled": true,
+    "model": null,
+    "provider": "chatgpt",
+    "reasoning_effort": "medium",
+    "timeout_seconds": 900,
+    "require_approve": true,
+    "blocking_severities": ["blocking"]
+  },
+  "pr": {
+    "enabled": false,
+    "draft": true,
+    "title": null,
+    "body_extra": ""
+  }
+}

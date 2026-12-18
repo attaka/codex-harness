@@ -1254,5 +1254,316 @@ class TestPrAndBatch(HarnessTestCase):
         self.assertEqual(after["pr"]["url"], payload["pr"]["url"])
 
 
+class TestPhase4CostAndRouting(HarnessTestCase):
+    def _two_model_catalog(self):
+        path = self.tmp / "two-models.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "stub-pro",
+                            "description": "Flagship coding model",
+                            "visibility": "list",
+                            "supported_in_api": True,
+                            "context_window": 400000,
+                            "priority": 1,
+                            "supported_reasoning_levels": [
+                                {"effort": "low"},
+                                {"effort": "medium"},
+                                {"effort": "high"},
+                                {"effort": "xhigh"},
+                            ],
+                        },
+                        {
+                            "slug": "stub-mini",
+                            "description": "Fast lightweight coding model",
+                            "visibility": "list",
+                            "supported_in_api": True,
+                            "context_window": 128000,
+                            "priority": 5,
+                            "supported_reasoning_levels": [
+                                {"effort": "low"},
+                                {"effort": "medium"},
+                                {"effort": "high"},
+                            ],
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        return str(path)
+
+    def _pricing_file(self):
+        path = self.tmp / "pricing.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "unit": "credits",
+                    "default_rates_per_1m": {
+                        "input": 10.0,
+                        "cached_input": 1.0,
+                        "cache_write_input": 12.5,
+                        "output": 40.0,
+                        "reasoning_output": 0.0,
+                    },
+                    "effort_multipliers": {
+                        "low": 0.8,
+                        "medium": 1.0,
+                        "high": 1.2,
+                        "xhigh": 1.5,
+                    },
+                    "models": {
+                        "stub-pro": {"multiplier": 1.0},
+                        "stub-mini": {"multiplier": 0.25},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return str(path)
+
+    def test_usage_summary_and_phase_credit_logging(self):
+        proc = self._run(env={"STUB_IMPL_SCENARIOS": "success", "STUB_REVIEW_SCENARIOS": "approve"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = self._payload(proc)
+        self.assertIn("cost", payload)
+        run_dir = self._latest_run_dir(payload)
+        state = self._state(run_dir)
+        self.assertEqual(len(state["reviews"]), 1)
+        self.assertEqual(state["reviews"][0]["verdict"], "approve")
+        self.assertGreater(state["usage_by_phase"]["impl"]["input_tokens"], 0)
+        self.assertGreater(state["usage_by_phase"]["review"]["input_tokens"], 0)
+        summ = state["usage_summary"]
+        self.assertEqual(summ["total_tokens"], 2240)
+        self.assertEqual(summ["impl_tokens"], 1120)
+        self.assertEqual(summ["review_tokens"], 1120)
+        self.assertAlmostEqual(summ["cache_hit_rate"], 0.4, places=3)
+        self.assertGreater(summ["total_credits"], 0.0)
+        self.assertGreater(summ["cache_saved_credits"], 0.0)
+        self.assertEqual(summ["wasted_retry_tokens"], 0)
+
+        for fmt in ("json", "table", "csv"):
+            rep = subprocess.run(
+                [sys.executable, str(HARNESS), "report", "--run-dir", str(run_dir), "--format", fmt],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=self._base_env(),
+            )
+            self.assertEqual(rep.returncode, 0, rep.stderr)
+            if fmt == "json":
+                rep_data = json.loads(rep.stdout)
+                self.assertEqual(rep_data["usage_summary"]["total_tokens"], 2240)
+            elif fmt == "table":
+                self.assertIn("impl", rep.stdout)
+                self.assertIn("review", rep.stdout)
+            else:
+                self.assertIn("phase,step,model,effort", rep.stdout)
+
+        lst = subprocess.run(
+            [sys.executable, str(HARNESS), "list", "--runs-root", str(self.runs_root), "--format", "table"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=self._base_env(),
+        )
+        self.assertEqual(lst.returncode, 0, lst.stderr)
+        self.assertIn("2240", lst.stdout)
+
+    def test_max_credits_budget_stops_run(self):
+        self._write_profile(
+            run={
+                "max_attempts": 2,
+                "attempt_timeout_seconds": 20,
+                "max_total_seconds": 120,
+                "max_credits": 0.0001,
+                "review_retries": 1,
+            }
+        )
+        proc = self._run(env={"STUB_IMPL_SCENARIOS": "success", "STUB_REVIEW_SCENARIOS": "approve"})
+        self.assertEqual(proc.returncode, 5, proc.stderr)
+        payload = self._payload(proc)
+        self.assertEqual(payload["status"], "budget_exhausted")
+        self.assertIn("max_credits exceeded", payload["reason"])
+        self.assertNotIn("impl.txt", self._commit_files(self._latest_run_dir(payload)))
+
+    def test_tiered_model_and_effort_escalation_on_retry(self):
+        catalog = self._two_model_catalog()
+        self._write_profile(
+            model={"preferred": "stub-pro", "provider": "chatgpt", "reasoning_effort": "high"},
+            review={"enabled": True, "model": "stub-pro", "provider": "chatgpt", "reasoning_effort": "high", "timeout_seconds": 60, "require_approve": True, "blocking_severities": ["blocking"]},
+            routing={
+                "impl_tiers": [
+                    {"model": "stub-mini", "reasoning_effort": "low"},
+                    {"model": "stub-pro", "reasoning_effort": "high"},
+                ],
+                "review_tiers": [
+                    {"model": "stub-mini", "reasoning_effort": "low"},
+                    {"model": "stub-pro", "reasoning_effort": "medium"},
+                ],
+                "reuse_session_on_retry": True,
+                "reuse_session_same_model_only": True,
+            },
+        )
+        proc = self._run(
+            env={
+                "STUB_CATALOG": catalog,
+                "STUB_IMPL_SCENARIOS": "test_fail,success",
+                "STUB_REVIEW_SCENARIOS": "approve",
+            }
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        impl_rows = self._kinds("impl")
+        rev_rows = self._kinds("review")
+        self.assertEqual(len(impl_rows), 2)
+        self.assertEqual(impl_rows[0]["model"], "stub-mini")
+        self.assertIn('model_reasoning_effort="low"', impl_rows[0]["config"])
+        self.assertFalse(impl_rows[0]["resume"])
+        self.assertEqual(impl_rows[1]["model"], "stub-pro")
+        self.assertIn('model_reasoning_effort="high"', impl_rows[1]["config"])
+        # Cross-model escalation must start a fresh session when reuse_session_same_model_only=True.
+        self.assertFalse(impl_rows[1]["resume"])
+        self.assertEqual(len(rev_rows), 1)
+        self.assertEqual(rev_rows[0]["model"], "stub-pro")
+        self.assertIn('model_reasoning_effort="medium"', rev_rows[0]["config"])
+
+        state = self._state(self._latest_run_dir(self._payload(proc)))
+        self.assertEqual(state["attempts"][0]["tier"], 1)
+        self.assertEqual(state["attempts"][1]["tier"], 2)
+        self.assertEqual(state["usage_summary"]["wasted_retry_tokens"], 1120)
+        self.assertIn("stub-mini@low", state["usage_summary"]["by_model"])
+        self.assertIn("stub-pro@high", state["usage_summary"]["by_model"])
+        self.assertIn("stub-pro@medium", state["usage_summary"]["by_model"])
+
+    def test_invalid_routing_tier_fails_preflight(self):
+        catalog = self._two_model_catalog()
+        self._write_profile(
+            model={"preferred": "stub-pro", "provider": "chatgpt", "reasoning_effort": "high"},
+            routing={
+                "impl_tiers": [
+                    {"model": "stub-mini", "reasoning_effort": "xhigh"},
+                ],
+                "review_tiers": [],
+                "reuse_session_on_retry": False,
+                "reuse_session_same_model_only": True,
+            },
+        )
+        proc = self._run(
+            env={
+                "STUB_CATALOG": catalog,
+                "STUB_IMPL_SCENARIOS": "success",
+                "STUB_REVIEW_SCENARIOS": "approve",
+            }
+        )
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(self._payload(proc)["reason"], "reasoning_not_supported")
+        self.assertEqual(self._invocations(), [])
+
+    def test_reuse_session_on_retry_same_model(self):
+        self._write_profile(
+            routing={
+                "impl_tiers": [
+                    {"model": None, "reasoning_effort": "low"},
+                    {"model": None, "reasoning_effort": "high"},
+                ],
+                "review_tiers": [],
+                "reuse_session_on_retry": True,
+                "reuse_session_same_model_only": True,
+            }
+        )
+        proc = self._run(
+            env={
+                "STUB_IMPL_SCENARIOS": "test_fail,success",
+                "STUB_REVIEW_SCENARIOS": "approve",
+            }
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        impl_rows = self._kinds("impl")
+        self.assertEqual(len(impl_rows), 2)
+        self.assertFalse(impl_rows[0]["resume"])
+        self.assertTrue(impl_rows[1]["resume"])
+        state = self._state(self._latest_run_dir(self._payload(proc)))
+        self.assertEqual(state["attempts"][0]["thread_id"], state["attempts"][1]["thread_id"])
+        self.assertEqual(state["attempts"][1]["mode"], "resume")
+
+    def test_compare_before_and_after_savings_evaluation(self):
+        catalog = self._two_model_catalog()
+        pricing = self._pricing_file()
+        base_root = self.tmp / "base-runs"
+        cand_root = self.tmp / "cand-runs"
+
+        # Baseline: stub-pro@high for impl & review
+        self._write_profile(
+            model={"preferred": "stub-pro", "provider": "chatgpt", "reasoning_effort": "high"},
+            review={"enabled": True, "model": "stub-pro", "provider": "chatgpt", "reasoning_effort": "high", "timeout_seconds": 60, "require_approve": True, "blocking_severities": ["blocking"]},
+        )
+        b_proc = self._run(
+            runs_root=base_root,
+            env={"STUB_CATALOG": catalog, "STUB_IMPL_SCENARIOS": "success", "STUB_REVIEW_SCENARIOS": "approve"},
+        )
+        self.assertEqual(b_proc.returncode, 0, b_proc.stderr)
+
+        # Candidate: stub-mini@low for impl & review via CLI overrides
+        c_proc = self._run(
+            runs_root=cand_root,
+            extra_args=["--model", "stub-mini", "--effort", "low", "--review-model", "stub-mini", "--review-effort", "low"],
+            env={"STUB_CATALOG": catalog, "STUB_IMPL_SCENARIOS": "success", "STUB_REVIEW_SCENARIOS": "approve"},
+        )
+        self.assertEqual(c_proc.returncode, 0, c_proc.stderr)
+
+        cmp_json = subprocess.run(
+            [
+                sys.executable,
+                str(HARNESS),
+                "compare",
+                "--baseline",
+                str(base_root),
+                "--candidate",
+                str(cand_root),
+                "--pricing",
+                pricing,
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=self._base_env(),
+        )
+        self.assertEqual(cmp_json.returncode, 0, cmp_json.stderr)
+        data = json.loads(cmp_json.stdout)
+        self.assertTrue(data["delta"]["quality_preserved"])
+        self.assertEqual(data["paired_count"], 1)
+        # stub-mini (0.25x * 0.8 = 0.20) vs stub-pro (1.0x * 1.2 = 1.20) -> 83.33% credit savings
+        self.assertAlmostEqual(data["delta"]["avg_credits_saved_pct"], 83.33, places=1)
+        self.assertAlmostEqual(data["delta"]["credits_per_success_saved_pct"], 83.33, places=1)
+        self.assertAlmostEqual(data["paired_tasks"][0]["credit_savings_pct"], 83.33, places=1)
+
+        cmp_table = subprocess.run(
+            [
+                sys.executable,
+                str(HARNESS),
+                "compare",
+                "--baseline",
+                str(base_root),
+                "--candidate",
+                str(cand_root),
+                "--pricing",
+                pricing,
+                "--format",
+                "table",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=self._base_env(),
+        )
+        self.assertEqual(cmp_table.returncode, 0, cmp_table.stderr)
+        self.assertIn("+83.33%", cmp_table.stdout)
+        self.assertIn("t1", cmp_table.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

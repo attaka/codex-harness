@@ -16,7 +16,9 @@ Requires Python 3.9+ and the Codex CLI 0.172+ (JSON event format used here).
 
 import argparse
 import copy
+import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -191,8 +193,32 @@ DEFAULT_CONFIG = {
         "attempt_timeout_seconds": 1800,
         "max_total_seconds": 7200,
         "max_total_tokens": None,
+        "max_credits": None,
         "max_gate_retries": 2,
         "review_retries": 1,
+    },
+    "routing": {
+        "impl_tiers": [],
+        "review_tiers": [],
+        "reuse_session_on_retry": False,
+        "reuse_session_same_model_only": True,
+    },
+    "pricing": {
+        "unit": "credits",
+        "default_rates_per_1m": {
+            "input": 1.0,
+            "cached_input": 0.1,
+            "cache_write_input": 1.25,
+            "output": 4.0,
+            "reasoning_output": 0.0,
+        },
+        "effort_multipliers": {
+            "low": 0.85,
+            "medium": 1.0,
+            "high": 1.15,
+            "xhigh": 1.35,
+        },
+        "models": {},
     },
     "git": {
         "base_branch": "main",
@@ -257,6 +283,53 @@ def validate_config(cfg):
             errors.append(f"run.{key} must be > 0")
     if run.get("max_total_tokens") is not None and run["max_total_tokens"] <= 0:
         errors.append("run.max_total_tokens must be > 0 or null")
+    if run.get("max_credits") is not None:
+        if not isinstance(run["max_credits"], (int, float)) or run["max_credits"] <= 0:
+            errors.append("run.max_credits must be a number > 0 or null")
+
+    routing = cfg.get("routing") or {}
+    if not isinstance(routing, dict):
+        errors.append("routing must be an object")
+    else:
+        for tier_key in ("impl_tiers", "review_tiers"):
+            tiers = routing.get(tier_key, [])
+            if not isinstance(tiers, list):
+                errors.append(f"routing.{tier_key} must be a list")
+            else:
+                for idx, tier in enumerate(tiers):
+                    if not isinstance(tier, dict):
+                        errors.append(f"routing.{tier_key}[{idx}] must be an object")
+                        continue
+                    if tier.get("model") is not None and not isinstance(tier.get("model"), str):
+                        errors.append(f"routing.{tier_key}[{idx}].model must be a string or null")
+                    if tier.get("reasoning_effort") is not None and not isinstance(tier.get("reasoning_effort"), str):
+                        errors.append(f"routing.{tier_key}[{idx}].reasoning_effort must be a string or null")
+        for bool_key in ("reuse_session_on_retry", "reuse_session_same_model_only"):
+            if not isinstance(routing.get(bool_key, False), bool):
+                errors.append(f"routing.{bool_key} must be a bool")
+
+    pricing = cfg.get("pricing") or {}
+    if not isinstance(pricing, dict):
+        errors.append("pricing must be an object")
+    else:
+        if not isinstance(pricing.get("unit", "credits"), str) or not pricing.get("unit", "credits"):
+            errors.append("pricing.unit must be a non-empty string")
+        rates = pricing.get("default_rates_per_1m")
+        if not isinstance(rates, dict):
+            errors.append("pricing.default_rates_per_1m must be an object")
+        else:
+            for rkey, rval in rates.items():
+                if not isinstance(rval, (int, float)) or rval < 0:
+                    errors.append(f"pricing.default_rates_per_1m.{rkey} must be a number >= 0")
+        mults = pricing.get("effort_multipliers")
+        if not isinstance(mults, dict):
+            errors.append("pricing.effort_multipliers must be an object")
+        else:
+            for mkey, mval in mults.items():
+                if not isinstance(mval, (int, float)) or mval <= 0:
+                    errors.append(f"pricing.effort_multipliers.{mkey} must be a number > 0")
+        if not isinstance(pricing.get("models", {}), dict):
+            errors.append("pricing.models must be an object")
 
     tests = cfg["tests"]
     if not isinstance(tests.get("cmd"), (list, str)):
@@ -435,6 +508,419 @@ def subtract_usage(base, delta):
 def usage_delta(reported, baseline):
     """Per-thread delta from a cumulative usage total (Codex resume semantics)."""
     return subtract_usage(reported, baseline)
+
+
+def empty_usage():
+    return {key: 0 for key in USAGE_KEYS}
+
+
+def cache_hit_rate(usage):
+    inp = int((usage or {}).get("input_tokens") or 0)
+    if inp <= 0:
+        return 0.0
+    cached = min(inp, int((usage or {}).get("cached_input_tokens") or 0))
+    return round(cached / inp, 4)
+
+
+def reasoning_share(usage):
+    out = int((usage or {}).get("output_tokens") or 0)
+    if out <= 0:
+        return 0.0
+    reas = min(out, int((usage or {}).get("reasoning_output_tokens") or 0))
+    return round(reas / out, 4)
+
+
+def load_pricing_override(path):
+    if not path:
+        return None
+    p = Path(path).expanduser().resolve()
+    if not p.is_file():
+        raise HarnessError("pricing_not_found", f"pricing file not found: {p}", EXIT_PREFLIGHT)
+    try:
+        raw = load_json(p)
+    except json.JSONDecodeError as exc:
+        raise HarnessError("invalid_pricing", f"invalid JSON in {p}: {exc}", EXIT_PREFLIGHT)
+    if not isinstance(raw, dict):
+        raise HarnessError("invalid_pricing", f"pricing file must be a JSON object: {p}", EXIT_PREFLIGHT)
+    if isinstance(raw.get("pricing"), dict):
+        raw = raw["pricing"]
+    return deep_merge(DEFAULT_CONFIG["pricing"], raw)
+
+
+def calculate_cost(usage, model_slug, effort, pricing_cfg):
+    pricing = deep_merge(DEFAULT_CONFIG["pricing"], pricing_cfg or {})
+    unit = pricing.get("unit") or "credits"
+    rates = dict(pricing.get("default_rates_per_1m") or {})
+    model_override = (pricing.get("models") or {}).get(model_slug or "") or {}
+    model_mult = float(model_override.get("multiplier", 1.0))
+    for key in ("input", "cached_input", "cache_write_input", "output", "reasoning_output"):
+        if key in model_override and model_override[key] is not None:
+            rates[key] = float(model_override[key])
+    effort_mults = pricing.get("effort_multipliers") or {}
+    effort_mult = float(effort_mults.get(effort or "medium", 1.0))
+    if "effort_multiplier" in model_override and model_override["effort_multiplier"] is not None:
+        effort_mult = float(model_override["effort_multiplier"])
+
+    inp = int((usage or {}).get("input_tokens") or 0)
+    cached = min(inp, int((usage or {}).get("cached_input_tokens") or 0))
+    uncached_inp = max(0, inp - cached)
+    cache_write = int((usage or {}).get("cache_write_input_tokens") or 0)
+    out = int((usage or {}).get("output_tokens") or 0)
+    reas = int((usage or {}).get("reasoning_output_tokens") or 0)
+
+    r_in = float(rates.get("input", 1.0))
+    r_cached = float(rates.get("cached_input", 0.1))
+    r_cwrite = float(rates.get("cache_write_input", 1.25))
+    r_out = float(rates.get("output", 4.0))
+    r_reas = float(rates.get("reasoning_output", 0.0))
+
+    scale = model_mult * effort_mult / 1_000_000.0
+    credits = (
+        uncached_inp * r_in
+        + cached * r_cached
+        + cache_write * r_cwrite
+        + out * r_out
+        + reas * r_reas
+    ) * scale
+    cache_saved = max(0.0, (r_in - r_cached) * cached * scale)
+    return {
+        "credits": round(credits, 6),
+        "unit": unit,
+        "cache_saved_credits": round(cache_saved, 6),
+        "model_multiplier": model_mult,
+        "effort_multiplier": effort_mult,
+    }
+
+
+def resolve_tier_configs(cfg, models, tiers_spec, default_model_slug, default_effort):
+    """Validate and resolve every configured routing tier up front (no silent fallback)."""
+    resolved = []
+    for idx, tier in enumerate(tiers_spec or []):
+        tier_effort = tier.get("reasoning_effort") or default_effort
+        tier_model_req = tier.get("model")
+        if tier_model_req:
+            chosen = choose_model(cfg, models, explicit=tier_model_req, effort=tier_effort)
+        else:
+            chosen = choose_model(cfg, models, explicit=default_model_slug, effort=tier_effort)
+        resolved.append({
+            "tier": idx + 1,
+            "model": chosen.get("slug"),
+            "reasoning_effort": tier_effort,
+        })
+    return resolved
+
+
+def pick_tier(resolved_tiers, index_1based, default_model_slug, default_effort):
+    if not resolved_tiers:
+        return default_model_slug, default_effort, None
+    pos = min(max(0, int(index_1based) - 1), len(resolved_tiers) - 1)
+    entry = resolved_tiers[pos]
+    return entry["model"], entry["reasoning_effort"], entry["tier"]
+
+
+def summarize_run_usage(state, pricing_cfg=None):
+    """Compute a consistent usage & credit summary for both new and legacy run.json files."""
+    cfg_pricing = ((state.get("config") or {}).get("pricing")) or {}
+    pricing = deep_merge(DEFAULT_CONFIG["pricing"], pricing_cfg if pricing_cfg is not None else cfg_pricing)
+    unit = pricing.get("unit") or "credits"
+
+    totals = {key: int((state.get("usage_totals") or {}).get(key) or 0) for key in USAGE_KEYS}
+    attempts = state.get("attempts") or []
+    reviews = state.get("reviews") or []
+
+    default_impl_model = state.get("model")
+    default_review_model = state.get("review_model") or default_impl_model
+    default_impl_effort = ((state.get("config") or {}).get("model") or {}).get("reasoning_effort") or "high"
+    default_review_effort = ((state.get("config") or {}).get("review") or {}).get("reasoning_effort") or default_impl_effort
+
+    impl_usage = empty_usage()
+    review_usage = empty_usage()
+    by_model_usage = {}
+    by_model_credits = {}
+    impl_credits = 0.0
+    review_credits = 0.0
+    cache_saved = 0.0
+    wasted_retry_tokens = 0
+    wasted_retry_credits = 0.0
+
+    succeeded = state.get("status") == "success"
+    last_attempt_idx = len(attempts) - 1
+
+    for idx, att in enumerate(attempts):
+        u = {key: int((att.get("usage") or {}).get(key) or 0) for key in USAGE_KEYS}
+        m = att.get("model") or default_impl_model
+        e = att.get("reasoning_effort") or default_impl_effort
+        c = calculate_cost(u, m, e, pricing)
+        add_usage(impl_usage, u)
+        impl_credits += c["credits"]
+        cache_saved += c["cache_saved_credits"]
+        mk = f"{m}@{e}"
+        by_model_usage.setdefault(mk, empty_usage())
+        add_usage(by_model_usage[mk], u)
+        by_model_credits[mk] = round(by_model_credits.get(mk, 0.0) + c["credits"], 6)
+        if (not succeeded) or (idx < last_attempt_idx):
+            wasted_retry_tokens += usage_total(u)
+            wasted_retry_credits += c["credits"]
+
+    if reviews:
+        for rev in reviews:
+            u = {key: int((rev.get("usage") or {}).get(key) or 0) for key in USAGE_KEYS}
+            m = rev.get("model") or default_review_model
+            e = rev.get("reasoning_effort") or default_review_effort
+            c = calculate_cost(u, m, e, pricing)
+            add_usage(review_usage, u)
+            review_credits += c["credits"]
+            cache_saved += c["cache_saved_credits"]
+            mk = f"{m}@{e}"
+            by_model_usage.setdefault(mk, empty_usage())
+            add_usage(by_model_usage[mk], u)
+            by_model_credits[mk] = round(by_model_credits.get(mk, 0.0) + c["credits"], 6)
+    else:
+        # Legacy run.json fallback: attribute remaining usage_totals to review.
+        inferred_rev = subtract_usage(totals, impl_usage)
+        if usage_total(inferred_rev) > 0:
+            c = calculate_cost(inferred_rev, default_review_model, default_review_effort, pricing)
+            add_usage(review_usage, inferred_rev)
+            review_credits += c["credits"]
+            cache_saved += c["cache_saved_credits"]
+            mk = f"{default_review_model}@{default_review_effort}"
+            by_model_usage.setdefault(mk, empty_usage())
+            add_usage(by_model_usage[mk], inferred_rev)
+            by_model_credits[mk] = round(by_model_credits.get(mk, 0.0) + c["credits"], 6)
+
+    total_tok = usage_total(totals)
+    impl_tok = usage_total(impl_usage)
+    rev_tok = usage_total(review_usage)
+    total_credits = round(impl_credits + review_credits, 6)
+
+    return {
+        "unit": unit,
+        "total_tokens": total_tok,
+        "uncached_input_tokens": max(0, totals["input_tokens"] - totals["cached_input_tokens"]),
+        "cached_input_tokens": totals["cached_input_tokens"],
+        "output_tokens": totals["output_tokens"],
+        "reasoning_output_tokens": totals["reasoning_output_tokens"],
+        "cache_hit_rate": cache_hit_rate(totals),
+        "reasoning_share": reasoning_share(totals),
+        "impl_tokens": impl_tok,
+        "review_tokens": rev_tok,
+        "review_token_share": round(rev_tok / total_tok, 4) if total_tok > 0 else 0.0,
+        "wasted_retry_tokens": wasted_retry_tokens,
+        "wasted_retry_credits": round(wasted_retry_credits, 6),
+        "total_credits": total_credits,
+        "impl_credits": round(impl_credits, 6),
+        "review_credits": round(review_credits, 6),
+        "cache_saved_credits": round(cache_saved, 6),
+        "calls": {
+            "impl": len(attempts),
+            "review": len(reviews) if reviews else (1 if rev_tok > 0 else 0),
+            "total": len(attempts) + (len(reviews) if reviews else (1 if rev_tok > 0 else 0)),
+        },
+        "by_phase": {
+            "impl": {"usage": impl_usage, "total_tokens": impl_tok, "credits": round(impl_credits, 6)},
+            "review": {"usage": review_usage, "total_tokens": rev_tok, "credits": round(review_credits, 6)},
+        },
+        "by_model": {
+            mk: {
+                "usage": u,
+                "total_tokens": usage_total(u),
+                "cache_hit_rate": cache_hit_rate(u),
+                "credits": by_model_credits.get(mk, 0.0),
+            }
+            for mk, u in sorted(by_model_usage.items())
+        },
+    }
+
+
+def format_table(headers, rows):
+    str_headers = [str(h) for h in headers]
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    widths = [len(h) for h in str_headers]
+    for row in str_rows:
+        for i, cell in enumerate(row):
+            if i < len(widths):
+                widths[i] = max(widths[i], len(cell))
+    lines = [
+        "  ".join(h.ljust(widths[i]) for i, h in enumerate(str_headers)),
+        "  ".join("-" * widths[i] for i in range(len(widths))),
+    ]
+    for row in str_rows:
+        lines.append("  ".join(row[i].ljust(widths[i]) for i in range(len(widths))))
+    return "\n".join(lines)
+
+
+def format_csv(headers, rows):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow(row)
+    return buf.getvalue().rstrip("\n")
+
+
+def discover_runs(paths):
+    """Collect run.json states from run directories, batch directories, or runs_root directories."""
+    found = []
+    seen = set()
+    for raw in paths or []:
+        p = Path(raw).expanduser().resolve()
+        candidates = []
+        if p.is_file() and p.name == "run.json":
+            candidates.append(p)
+        elif p.is_dir():
+            direct = p / "run.json"
+            if direct.is_file():
+                candidates.append(direct)
+            else:
+                for child in sorted(p.iterdir()):
+                    if child.is_dir() and (child / "run.json").is_file():
+                        candidates.append(child / "run.json")
+                    elif child.is_dir():
+                        for grand in sorted(child.iterdir()):
+                            if grand.is_dir() and (grand / "run.json").is_file():
+                                candidates.append(grand / "run.json")
+        else:
+            raise HarnessError("run_not_found", f"path not found: {p}", EXIT_PREFLIGHT)
+        for state_path in candidates:
+            key = str(state_path)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                state = load_json(state_path)
+            except Exception:
+                continue
+            found.append((state_path.parent, state))
+    return found
+
+
+def aggregate_runs(run_entries, pricing_cfg=None):
+    total_runs = len(run_entries)
+    successes = 0
+    total_tokens = 0
+    impl_tokens = 0
+    review_tokens = 0
+    wasted_tokens = 0
+    total_credits = 0.0
+    impl_credits = 0.0
+    review_credits = 0.0
+    cache_saved = 0.0
+    total_attempts = 0
+    total_elapsed = 0.0
+    usage_sum = empty_usage()
+    unit = (pricing_cfg or {}).get("unit") or "credits"
+    per_task = {}
+
+    for run_dir, state in run_entries:
+        summ = summarize_run_usage(state, pricing_cfg=pricing_cfg)
+        unit = summ["unit"]
+        ok = state.get("status") == "success"
+        if ok:
+            successes += 1
+        total_tokens += summ["total_tokens"]
+        impl_tokens += summ["impl_tokens"]
+        review_tokens += summ["review_tokens"]
+        wasted_tokens += summ["wasted_retry_tokens"]
+        total_credits += summ["total_credits"]
+        impl_credits += summ["impl_credits"]
+        review_credits += summ["review_credits"]
+        cache_saved += summ["cache_saved_credits"]
+        total_attempts += len(state.get("attempts") or [])
+        total_elapsed += float(state.get("elapsed_seconds") or 0.0)
+        add_usage(usage_sum, state.get("usage_totals") or {})
+
+        tid = state.get("task_id") or state.get("run_id") or run_dir.name
+        per_task[tid] = {
+            "run_id": state.get("run_id", run_dir.name),
+            "status": state.get("status"),
+            "success": ok,
+            "attempts": len(state.get("attempts") or []),
+            "models": sorted(summ["by_model"].keys()),
+            "total_tokens": summ["total_tokens"],
+            "credits": summ["total_credits"],
+            "cache_hit_rate": summ["cache_hit_rate"],
+            "elapsed_seconds": round(float(state.get("elapsed_seconds") or 0.0), 3),
+        }
+
+    return {
+        "unit": unit,
+        "runs": total_runs,
+        "successes": successes,
+        "success_rate": round(successes / total_runs, 4) if total_runs > 0 else 0.0,
+        "total_tokens": total_tokens,
+        "avg_tokens_per_run": round(total_tokens / total_runs, 2) if total_runs > 0 else 0.0,
+        "tokens_per_success": round(total_tokens / successes, 2) if successes > 0 else None,
+        "impl_tokens": impl_tokens,
+        "review_tokens": review_tokens,
+        "wasted_retry_tokens": wasted_tokens,
+        "total_credits": round(total_credits, 6),
+        "avg_credits_per_run": round(total_credits / total_runs, 6) if total_runs > 0 else 0.0,
+        "credits_per_success": round(total_credits / successes, 6) if successes > 0 else None,
+        "impl_credits": round(impl_credits, 6),
+        "review_credits": round(review_credits, 6),
+        "cache_saved_credits": round(cache_saved, 6),
+        "cache_hit_rate": cache_hit_rate(usage_sum),
+        "avg_attempts": round(total_attempts / total_runs, 3) if total_runs > 0 else 0.0,
+        "avg_elapsed_seconds": round(total_elapsed / total_runs, 3) if total_runs > 0 else 0.0,
+        "per_task": per_task,
+    }
+
+
+def _pct_saved(base_val, cand_val):
+    if base_val is None or cand_val is None or base_val <= 0:
+        return None
+    return round((base_val - cand_val) / base_val * 100.0, 2)
+
+
+def compare_run_sets(baseline_entries, candidate_entries, pricing_cfg=None, baseline_label="baseline", candidate_label="candidate"):
+    base = aggregate_runs(baseline_entries, pricing_cfg=pricing_cfg)
+    cand = aggregate_runs(candidate_entries, pricing_cfg=pricing_cfg)
+
+    paired = []
+    common_tasks = sorted(set(base["per_task"].keys()) & set(cand["per_task"].keys()))
+    for tid in common_tasks:
+        b = base["per_task"][tid]
+        c = cand["per_task"][tid]
+        paired.append({
+            "task_id": tid,
+            "baseline_status": b["status"],
+            "candidate_status": c["status"],
+            "baseline_attempts": b["attempts"],
+            "candidate_attempts": c["attempts"],
+            "baseline_models": b["models"],
+            "candidate_models": c["models"],
+            "baseline_tokens": b["total_tokens"],
+            "candidate_tokens": c["total_tokens"],
+            "token_savings_pct": _pct_saved(b["total_tokens"], c["total_tokens"]),
+            "baseline_credits": b["credits"],
+            "candidate_credits": c["credits"],
+            "credit_savings_pct": _pct_saved(b["credits"], c["credits"]),
+        })
+
+    delta = {
+        "success_rate_pp": round((cand["success_rate"] - base["success_rate"]) * 100.0, 2),
+        "avg_tokens_delta": round(cand["avg_tokens_per_run"] - base["avg_tokens_per_run"], 2),
+        "avg_tokens_saved_pct": _pct_saved(base["avg_tokens_per_run"], cand["avg_tokens_per_run"]),
+        "tokens_per_success_saved_pct": _pct_saved(base["tokens_per_success"], cand["tokens_per_success"]),
+        "avg_credits_delta": round(cand["avg_credits_per_run"] - base["avg_credits_per_run"], 6),
+        "avg_credits_saved_pct": _pct_saved(base["avg_credits_per_run"], cand["avg_credits_per_run"]),
+        "credits_per_success_saved_pct": _pct_saved(base["credits_per_success"], cand["credits_per_success"]),
+        "impl_credits_saved_pct": _pct_saved(base["impl_credits"], cand["impl_credits"]),
+        "review_credits_saved_pct": _pct_saved(base["review_credits"], cand["review_credits"]),
+        "cache_hit_rate_pp": round((cand["cache_hit_rate"] - base["cache_hit_rate"]) * 100.0, 2),
+        "quality_preserved": cand["success_rate"] >= base["success_rate"],
+    }
+
+    return {
+        "unit": cand["unit"] if cand["runs"] else base["unit"],
+        "baseline_label": baseline_label,
+        "candidate_label": candidate_label,
+        "baseline": {k: v for k, v in base.items() if k != "per_task"},
+        "candidate": {k: v for k, v in cand.items() if k != "per_task"},
+        "delta": delta,
+        "paired_count": len(paired),
+        "paired_tasks": paired,
+    }
 
 
 class Logger:
@@ -732,10 +1218,22 @@ class Runner:
         self.started_wall = time.time()
         self.started_utc = utcnow()
         self.attempts = []
+        self.reviews = []
         self.thread_ids = []
         self.impl_thread_ids = []
         self.review_thread_ids = []
-        self.usage_totals = {key: 0 for key in USAGE_KEYS}
+        self.usage_totals = empty_usage()
+        self.usage_by_phase = {"impl": empty_usage(), "review": empty_usage()}
+        self.usage_by_model = {}
+        self.cost_totals = {
+            "unit": (cfg.get("pricing") or {}).get("unit") or "credits",
+            "credits": 0.0,
+            "cache_saved_credits": 0.0,
+            "by_phase": {"impl": 0.0, "review": 0.0},
+            "by_model": {},
+        }
+        self.impl_tiers = []
+        self.review_tiers = []
         self.status = None
         self.reason = None
         self._approved = False
@@ -796,6 +1294,13 @@ class Runner:
             )
         self.review_model_slug = self.review_model.get("slug")
         self.model_slug = self.model.get("slug")
+        routing_cfg = cfg.get("routing") or {}
+        self.impl_tiers = resolve_tier_configs(
+            cfg, models, routing_cfg.get("impl_tiers"), self.model_slug, self.reasoning_effort
+        )
+        self.review_tiers = resolve_tier_configs(
+            cfg, models, routing_cfg.get("review_tiers"), self.review_model_slug, self.review_reasoning_effort
+        )
         self._check_provider(self.provider, self.auth_mode, cfg, "model")
         self._check_provider(self.review_provider, self.auth_mode, cfg, "review")
 
@@ -853,6 +1358,9 @@ class Runner:
             base_sha=self.base_sha,
             reasoning_effort=self.reasoning_effort,
             review_reasoning_effort=self.review_reasoning_effort,
+            impl_tiers=self.impl_tiers,
+            review_tiers=self.review_tiers,
+            reuse_session_on_retry=bool((cfg.get("routing") or {}).get("reuse_session_on_retry", False)),
             provider=self.provider,
             review_provider=self.review_provider,
         )
@@ -950,6 +1458,13 @@ class Runner:
                 {"model": self.review_model_slug, "requested": review_effort,
                  "supported": supported_efforts(review_match)},
             )
+        routing_cfg = self.cfg.get("routing") or {}
+        self.impl_tiers = resolve_tier_configs(
+            self.cfg, models, routing_cfg.get("impl_tiers"), self.model_slug, impl_effort
+        )
+        self.review_tiers = resolve_tier_configs(
+            self.cfg, models, routing_cfg.get("review_tiers"), self.review_model_slug, review_effort
+        )
         self._check_provider(
             self.cfg["model"].get("provider") or "chatgpt",
             self.auth_mode,
@@ -1028,7 +1543,25 @@ class Runner:
 
     # ---------- codex ----------
 
-    def _run_codex(self, prompt, *, phase, attempt, session_id, sandbox, timeout, schema_path=None):
+    def _record_usage(self, phase, model_slug, effort, delta):
+        add_usage(self.usage_totals, delta)
+        phase_key = "impl" if phase == "impl" else "review"
+        add_usage(self.usage_by_phase.setdefault(phase_key, empty_usage()), delta)
+        mk = f"{model_slug}@{effort}"
+        add_usage(self.usage_by_model.setdefault(mk, empty_usage()), delta)
+        cost = calculate_cost(delta, model_slug, effort, self.cfg.get("pricing"))
+        self.cost_totals["unit"] = cost["unit"]
+        self.cost_totals["credits"] = round(self.cost_totals.get("credits", 0.0) + cost["credits"], 6)
+        self.cost_totals["cache_saved_credits"] = round(
+            self.cost_totals.get("cache_saved_credits", 0.0) + cost["cache_saved_credits"], 6
+        )
+        by_phase = self.cost_totals.setdefault("by_phase", {"impl": 0.0, "review": 0.0})
+        by_phase[phase_key] = round(by_phase.get(phase_key, 0.0) + cost["credits"], 6)
+        by_model = self.cost_totals.setdefault("by_model", {})
+        by_model[mk] = round(by_model.get(mk, 0.0) + cost["credits"], 6)
+        return cost
+
+    def _run_codex(self, prompt, *, phase, attempt, session_id, sandbox, timeout, schema_path=None, model_slug=None, effort=None):
         prompt_path = self.prompt_dir / f"{phase}-{attempt}{'-resume' if session_id else ''}.txt"
         prompt_path.write_text(prompt, encoding="utf-8")
         raw_path = self.run_dir / f"codex-{phase}-{attempt}{'-resume' if session_id else ''}.jsonl"
@@ -1037,9 +1570,10 @@ class Runner:
         cmd = [self.codex_bin, "exec"]
         if session_id:
             cmd.append("resume")
-        effort = self.reasoning_effort if phase == "impl" else self.review_reasoning_effort
-        cmd.extend(["--json", "--model", self.model_slug if phase == "impl" else self.review_model_slug, "--sandbox", sandbox])
-        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        use_effort = effort or (self.reasoning_effort if phase == "impl" else self.review_reasoning_effort)
+        use_model = model_slug or (self.model_slug if phase == "impl" else self.review_model_slug)
+        cmd.extend(["--json", "--model", use_model, "--sandbox", sandbox])
+        cmd.extend(["-c", f'model_reasoning_effort="{use_effort}"'])
         if schema_path:
             cmd.extend(["--output-schema", schema_path])
         if session_id:
@@ -1052,9 +1586,9 @@ class Runner:
             attempt=attempt,
             mode="resume" if session_id else "new",
             session_id=session_id,
-            model=self.model_slug if phase == "impl" else self.review_model_slug,
+            model=use_model,
             sandbox=sandbox,
-            reasoning_effort=effort,
+            reasoning_effort=use_effort,
             timeout_seconds=timeout,
             prompt_file=str(prompt_path),
             raw_file=str(raw_path),
@@ -1074,20 +1608,23 @@ class Runner:
             if thread_id not in self.thread_ids:
                 self.thread_ids.append(thread_id)
         status, message, usage = classify_execution(proc, parsed)
-        reported = usage or {key: 0 for key in USAGE_KEYS}
+        reported = usage or empty_usage()
         if any(int(reported.get(key) or 0) for key in USAGE_KEYS):
-            baseline = self.thread_baselines.get(thread_id, {key: 0 for key in USAGE_KEYS})
+            baseline = self.thread_baselines.get(thread_id, empty_usage())
             delta = usage_delta(reported, baseline)
-            add_usage(self.usage_totals, delta)
+            cost = self._record_usage(phase, use_model, use_effort, delta)
             self.thread_baselines[thread_id] = reported
         else:
-            delta = {key: 0 for key in USAGE_KEYS}
+            delta = empty_usage()
+            cost = calculate_cost(delta, use_model, use_effort, self.cfg.get("pricing"))
         self.logger.event(
             "codex.finished",
             phase=phase,
             attempt=attempt,
             mode="resume" if session_id else "new",
             session_id=thread_id,
+            model=use_model,
+            reasoning_effort=use_effort,
             returncode=proc["returncode"],
             timed_out=proc.get("timed_out", False),
             duration_seconds=round(proc["duration"], 3),
@@ -1097,12 +1634,18 @@ class Runner:
             error=message,
             usage=delta,
             usage_reported=reported,
+            cache_hit_rate=cache_hit_rate(delta),
+            cost=cost,
         )
         return {
             "status": status,
             "message": message,
             "usage": delta,
             "usage_reported": reported,
+            "cost": cost,
+            "cache_hit_rate": cache_hit_rate(delta),
+            "model": use_model,
+            "reasoning_effort": use_effort,
             "thread_id": thread_id,
             "returncode": proc["returncode"],
             "timed_out": proc.get("timed_out", False),
@@ -1205,6 +1748,9 @@ class Runner:
         spec_timeout = int(self.cfg["review"]["timeout_seconds"])
         if timeout is None:
             timeout = spec_timeout
+        rev_model, rev_effort, rev_tier = pick_tier(
+            self.review_tiers, attempt, self.review_model_slug, self.review_reasoning_effort
+        )
         suffix = f"-g{gate_round}" if gate_round > 1 else ""
         last = None
         for attempt_no in range(1, max_retries + 2):
@@ -1220,18 +1766,18 @@ class Runner:
             prompt_path = self.prompt_dir / f"review-{attempt}{suffix}-{attempt_no}.txt"
             prompt_path.write_text(prompt, encoding="utf-8")
             os.chmod(prompt_path, 0o600)
-            self.logger.event("review.started", attempt=attempt, review_attempt=attempt_no, gate_round=gate_round, model=self.review_model_slug, reasoning_effort=self.review_reasoning_effort)
+            self.logger.event("review.started", attempt=attempt, review_attempt=attempt_no, gate_round=gate_round, model=rev_model, reasoning_effort=rev_effort, tier=rev_tier)
             proc = run_capture(
                 [
                     self.codex_bin,
                     "exec",
                     "--json",
                     "--model",
-                    self.review_model_slug,
+                    rev_model,
                     "--sandbox",
                     "read-only",
                     "-c",
-                    f'model_reasoning_effort="{self.review_reasoning_effort}"',
+                    f'model_reasoning_effort="{rev_effort}"',
                     "--output-schema",
                     str(self.review_schema_path),
                     prompt,
@@ -1249,14 +1795,15 @@ class Runner:
                     self.review_thread_ids.append(thread_id)
                 if thread_id not in self.thread_ids:
                     self.thread_ids.append(thread_id)
-            reported = parsed["usage"] or {key: 0 for key in USAGE_KEYS}
+            reported = parsed["usage"] or empty_usage()
             if any(int(reported.get(key) or 0) for key in USAGE_KEYS):
-                baseline = self.thread_baselines.get(thread_id, {key: 0 for key in USAGE_KEYS})
+                baseline = self.thread_baselines.get(thread_id, empty_usage())
                 delta = usage_delta(reported, baseline)
-                add_usage(self.usage_totals, delta)
+                cost = self._record_usage("review", rev_model, rev_effort, delta)
                 self.thread_baselines[thread_id] = reported
             else:
-                delta = {key: 0 for key in USAGE_KEYS}
+                delta = empty_usage()
+                cost = calculate_cost(delta, rev_model, rev_effort, self.cfg.get("pricing"))
 
             text = ""
             for event in reversed(parsed["events"]):
@@ -1278,6 +1825,13 @@ class Runner:
                 "valid": valid,
                 "verdict": verdict_obj.get("verdict") if valid else None,
                 "findings": verdict_obj.get("findings") if valid else [],
+                "model": rev_model,
+                "reasoning_effort": rev_effort,
+                "tier": rev_tier,
+                "usage": delta,
+                "usage_reported": reported,
+                "cost": cost,
+                "cache_hit_rate": cache_hit_rate(delta),
                 "thread_id": thread_id,
                 "returncode": proc["returncode"],
                 "timed_out": proc.get("timed_out", False),
@@ -1286,20 +1840,44 @@ class Runner:
                 "raw_file": str(raw_path),
                 "message": "" if valid else "review output was not valid JSON matching the schema",
             }
+            self.reviews.append(
+                {
+                    "attempt": attempt,
+                    "review_attempt": attempt_no,
+                    "gate_round": gate_round,
+                    "model": rev_model,
+                    "reasoning_effort": rev_effort,
+                    "tier": rev_tier,
+                    "valid": valid,
+                    "verdict": last["verdict"],
+                    "findings_count": len(last["findings"]),
+                    "thread_id": thread_id,
+                    "usage": delta,
+                    "usage_reported": reported,
+                    "cache_hit_rate": cache_hit_rate(delta),
+                    "cost": cost,
+                    "duration_seconds": round(proc["duration"], 3),
+                    "raw_file": str(raw_path),
+                }
+            )
             self.logger.event(
                 "review.finished",
                 attempt=attempt,
                 review_attempt=attempt_no,
                 gate_round=gate_round,
+                model=rev_model,
+                tier=rev_tier,
                 valid=valid,
                 verdict=last["verdict"],
                 findings=len(last["findings"]),
-                reasoning_effort=self.review_reasoning_effort,
+                reasoning_effort=rev_effort,
                 duration_seconds=round(proc["duration"], 3),
                 session_id=thread_id,
                 raw_file=str(raw_path),
                 usage=delta,
                 usage_reported=reported,
+                cache_hit_rate=cache_hit_rate(delta),
+                cost=cost,
                 budget_limited=last["budget_limited"],
             )
             if valid:
@@ -1569,6 +2147,11 @@ class Runner:
             self.status = "budget_exhausted"
             self.reason = f"max_total_tokens exceeded before {phase}"
             return False
+        max_credits = self.cfg["run"].get("max_credits")
+        if max_credits is not None and float(self.cost_totals.get("credits") or 0.0) >= float(max_credits):
+            self.status = "budget_exhausted"
+            self.reason = f"max_credits exceeded before {phase}"
+            return False
         return True
 
     def phase_budget(self, spec_timeout):
@@ -1604,15 +2187,38 @@ class Runner:
             rate_limit_retries = 0
             done = False
 
+            routing_cfg = self.cfg.get("routing") or {}
+            reuse_on_retry = bool(routing_cfg.get("reuse_session_on_retry", False))
+            reuse_same_model_only = bool(routing_cfg.get("reuse_session_same_model_only", True))
+            last_impl_thread_id = self.impl_thread_ids[-1] if self.impl_thread_ids else None
+            last_impl_model = self.attempts[-1].get("model") if self.attempts else None
+
             for attempt in range(first_attempt, max_attempts + 1):
                 if not self.check_budget("before attempt"):
                     done = True
                     break
-                session_id = first_session_id if attempt == first_attempt else None
+                attempt_model, attempt_effort, attempt_tier = pick_tier(
+                    self.impl_tiers, attempt, self.model_slug, self.reasoning_effort
+                )
+                if attempt == first_attempt and first_session_id:
+                    session_id = first_session_id
+                elif reuse_on_retry and last_impl_thread_id and (
+                    not reuse_same_model_only or last_impl_model == attempt_model
+                ):
+                    session_id = last_impl_thread_id
+                else:
+                    session_id = None
+
                 if attempt == first_attempt and followup:
                     prompt = (
                         f"{followup}\n\n---\n\nOriginal task\n\n{self.task}"
                         + ("\n\nACCEPTANCE CRITERIA\n" + self.acceptance if self.acceptance else "")
+                    )
+                elif session_id and feedback:
+                    prompt = (
+                        f"Attempt {attempt} follow-up in the same session.\n\n"
+                        f"PREVIOUS ATTEMPT FEEDBACK\n{feedback}\n\n"
+                        "Fix the issues above while keeping changes minimal. Do not commit, push, or open a PR."
                     )
                 else:
                     prompt = build_impl_prompt(
@@ -1638,7 +2244,12 @@ class Runner:
                     session_id=session_id,
                     sandbox="workspace-write",
                     timeout=timeout,
+                    model_slug=attempt_model,
+                    effort=attempt_effort,
                 )
+                if result["thread_id"]:
+                    last_impl_thread_id = result["thread_id"]
+                    last_impl_model = attempt_model
                 if result["status"] == "timeout" and budget_limited:
                     self.status = "budget_exhausted"
                     self.reason = "max_total_seconds exceeded during implementation"
@@ -1648,11 +2259,16 @@ class Runner:
                     {
                         "attempt": attempt,
                         "mode": "resume" if session_id else "new",
+                        "model": attempt_model,
+                        "reasoning_effort": attempt_effort,
+                        "tier": attempt_tier,
                         "status": result["status"],
                         "error": result["message"],
                         "thread_id": result["thread_id"],
                         "usage": result["usage"],
                         "usage_reported": result.get("usage_reported"),
+                        "cache_hit_rate": result.get("cache_hit_rate", 0.0),
+                        "cost": result.get("cost"),
                         "duration_seconds": round(result["duration"], 3),
                         "raw_file": result["raw_file"],
                     }
@@ -1660,11 +2276,17 @@ class Runner:
                 self.logger.event(
                     "attempt.finished",
                     attempt=attempt,
+                    mode="resume" if session_id else "new",
+                    model=attempt_model,
+                    reasoning_effort=attempt_effort,
+                    tier=attempt_tier,
                     status=result["status"],
                     thread_id=result["thread_id"],
                     duration_seconds=round(result["duration"], 3),
                     usage=result["usage"],
                     usage_reported=result.get("usage_reported"),
+                    cache_hit_rate=result.get("cache_hit_rate", 0.0),
+                    cost=result.get("cost"),
                 )
                 self.save_state()
 
@@ -1923,7 +2545,10 @@ class Runner:
                     status=self.status,
                     reason=self.reason,
                     attempts=len(self.attempts),
+                    reviews=len(self.reviews),
                     usage=self.usage_totals,
+                    usage_by_phase=self.usage_by_phase,
+                    cost=self.cost_totals,
                     elapsed_seconds=round(time.time() - self.started_wall, 3),
                     pr=self.pr,
                 )
@@ -1941,7 +2566,7 @@ class Runner:
             self.reason = self.reason or "no terminal status"
 
     def run_dir_state(self):
-        return {
+        state = {
             "schema": SCHEMA,
             "run_id": self.run_id,
             "profile": self.profile_path,
@@ -1956,13 +2581,22 @@ class Runner:
             "worktree": str(self.worktree) if self.worktree else None,
             "model": self.model.get("slug") if self.model else None,
             "review_model": self.review_model_slug if hasattr(self, "review_model_slug") else None,
+            "routing_resolved": {
+                "impl_tiers": self.impl_tiers,
+                "review_tiers": self.review_tiers,
+                "reuse_session_on_retry": bool((self.cfg.get("routing") or {}).get("reuse_session_on_retry", False)),
+            },
             "auth_mode": self.auth_mode,
             "codex_version": self.version,
             "thread_ids": self.thread_ids,
             "impl_thread_ids": self.impl_thread_ids,
             "review_thread_ids": self.review_thread_ids,
             "attempts": self.attempts,
+            "reviews": self.reviews,
             "usage_totals": self.usage_totals,
+            "usage_by_phase": self.usage_by_phase,
+            "usage_by_model": self.usage_by_model,
+            "cost_totals": self.cost_totals,
             "usage_budget_total": self.usage_budget_total(),
             "commit_sha": self.commit_sha,
             "phase": self.phase,
@@ -1983,6 +2617,8 @@ class Runner:
                 if not key.startswith("_")
             },
         }
+        state["usage_summary"] = summarize_run_usage(state)
+        return state
 
     def save_state(self):
         write_json(self.run_dir / "run.json", self.run_dir_state())
@@ -2041,16 +2677,26 @@ def cmd_validate(args):
     cfg["_repo"] = repo
     # Resolve model without writing anything.
     models = fetch_catalog(cfg)
-    chosen = choose_model(cfg, models, explicit=args.model)
+    impl_effort = cfg["model"].get("reasoning_effort") or "high"
+    review_effort = cfg["review"].get("reasoning_effort") or impl_effort
+    chosen = choose_model(cfg, models, explicit=args.model, effort=impl_effort)
     review_pref = cfg["review"].get("model")
-    review_model = choose_model(cfg, models, explicit=review_pref) if review_pref else chosen
+    review_model = choose_model(cfg, models, explicit=review_pref, effort=review_effort) if review_pref else choose_model(cfg, models, explicit=chosen.get("slug"), effort=review_effort)
+    routing_cfg = cfg.get("routing") or {}
+    impl_tiers = resolve_tier_configs(cfg, models, routing_cfg.get("impl_tiers"), chosen.get("slug"), impl_effort)
+    review_tiers = resolve_tier_configs(cfg, models, routing_cfg.get("review_tiers"), review_model.get("slug"), review_effort)
     print(json.dumps({
         "ok": True,
         "profile": cfg["_profile_path"],
         "repo": str(Path(repo).expanduser().resolve()),
         "base_branch": cfg["git"]["base_branch"],
         "model": chosen.get("slug"),
+        "reasoning_effort": impl_effort,
         "review_model": review_model.get("slug"),
+        "review_reasoning_effort": review_effort,
+        "impl_tiers": impl_tiers,
+        "review_tiers": review_tiers,
+        "reuse_session_on_retry": bool(routing_cfg.get("reuse_session_on_retry", False)),
         "max_attempts": cfg["run"]["max_attempts"],
         "attempt_timeout_seconds": cfg["run"]["attempt_timeout_seconds"],
         "max_total_seconds": cfg["run"]["max_total_seconds"],
@@ -2094,6 +2740,14 @@ def cmd_run(args):
     acceptance = read_task_input(args.acceptance_file, args.acceptance_text, "acceptance", required=False)
     if args.model:
         cfg["model"]["preferred"] = args.model
+    if getattr(args, "effort", None):
+        cfg["model"]["reasoning_effort"] = args.effort
+    if getattr(args, "review_model", None):
+        cfg["review"]["model"] = args.review_model
+    if getattr(args, "review_effort", None):
+        cfg["review"]["reasoning_effort"] = args.review_effort
+    if getattr(args, "reuse_session_on_retry", False):
+        cfg.setdefault("routing", {})["reuse_session_on_retry"] = True
     if args.no_pr:
         cfg["pr"]["enabled"] = False
     if args.test_cmd:
@@ -2125,7 +2779,12 @@ def cmd_run(args):
                 "ok": True,
                 "run_dir": str(run_dir),
                 "model": runner.model.get("slug"),
+                "reasoning_effort": runner.reasoning_effort,
                 "review_model": runner.review_model_slug,
+                "review_reasoning_effort": runner.review_reasoning_effort,
+                "impl_tiers": runner.impl_tiers,
+                "review_tiers": runner.review_tiers,
+                "reuse_session_on_retry": bool((cfg.get("routing") or {}).get("reuse_session_on_retry", False)),
                 "repo": str(runner.repo),
                 "base_branch": runner.base_branch,
                 "base_sha": runner.base_sha,
@@ -2142,13 +2801,13 @@ def cmd_run(args):
 
     runner.execute()
     runner.save_state()
-    summary = runner.run_dir_state()
     print(json.dumps({
         "run_id": runner.run_id,
         "status": runner.status,
         "reason": runner.reason,
         "attempts": len(runner.attempts),
         "usage": runner.usage_totals,
+        "cost": runner.cost_totals,
         "elapsed_seconds": round(time.time() - runner.started_wall, 3),
         "pr": runner.pr,
         "run_dir": str(runner.run_dir),
@@ -2170,12 +2829,21 @@ def cmd_resume(args):
         run_dir,
     )
     runner.attempts = state.get("attempts", [])
+    runner.reviews = state.get("reviews", [])
     runner.thread_ids = state.get("thread_ids", [])
     runner.impl_thread_ids = state.get("impl_thread_ids") or [
         item.get("thread_id") for item in runner.attempts if item.get("thread_id")
     ]
     runner.review_thread_ids = state.get("review_thread_ids", [])
     runner.usage_totals = {key: int((state.get("usage_totals") or {}).get(key) or 0) for key in USAGE_KEYS}
+    saved_by_phase = state.get("usage_by_phase") or {}
+    runner.usage_by_phase = {
+        "impl": {key: int((saved_by_phase.get("impl") or {}).get(key) or 0) for key in USAGE_KEYS},
+        "review": {key: int((saved_by_phase.get("review") or {}).get(key) or 0) for key in USAGE_KEYS},
+    }
+    runner.usage_by_model = copy.deepcopy(state.get("usage_by_model") or {})
+    if isinstance(state.get("cost_totals"), dict):
+        runner.cost_totals = copy.deepcopy(state["cost_totals"])
     runner.thread_baselines = state.get("thread_usage_baselines") or {}
     runner.status = state.get("status")
     runner.reason = state.get("reason")
@@ -2290,8 +2958,15 @@ Runner.status_exit_code = status_exit
 
 def cmd_list(args):
     root = Path(args.runs_root).expanduser().resolve()
+    pricing_override = load_pricing_override(getattr(args, "pricing", None))
+    fmt = getattr(args, "format", "json") or "json"
     if not root.is_dir():
-        print(json.dumps({"runs": []}))
+        if fmt == "json":
+            print(json.dumps({"runs": []}))
+        elif fmt == "table":
+            print("(no runs)")
+        else:
+            print(format_csv(["run_id", "status", "task_id", "model", "attempts", "total_tokens", "credits", "unit", "cache_hit_rate", "elapsed_seconds", "started_at"], []))
         return EXIT_OK
     runs = []
     for path in sorted(root.iterdir(), reverse=True):
@@ -2302,39 +2977,203 @@ def cmd_list(args):
             state = load_json(state_path)
         except Exception:
             continue
+        summ = summarize_run_usage(state, pricing_cfg=pricing_override)
         runs.append({
             "run_id": state.get("run_id", path.name),
             "status": state.get("status"),
             "reason": state.get("reason"),
             "task_id": state.get("task_id"),
             "model": state.get("model"),
+            "review_model": state.get("review_model"),
             "attempts": len(state.get("attempts") or []),
+            "total_tokens": summ["total_tokens"],
+            "credits": summ["total_credits"],
+            "unit": summ["unit"],
+            "cache_hit_rate": summ["cache_hit_rate"],
+            "elapsed_seconds": state.get("elapsed_seconds"),
             "pr": (state.get("pr") or {}).get("status"),
             "started_at": state.get("started_at"),
         })
-    print(json.dumps({"runs": runs}, ensure_ascii=False, indent=2))
+    if fmt == "json":
+        print(json.dumps({"runs": runs}, ensure_ascii=False, indent=2))
+    else:
+        headers = ["run_id", "status", "task_id", "model", "attempts", "total_tokens", "credits", "unit", "cache_hit%", "elapsed_s"]
+        rows = [
+            [
+                r["run_id"],
+                r["status"] or "",
+                r["task_id"] or "",
+                r["model"] or "",
+                r["attempts"],
+                r["total_tokens"],
+                f"{r['credits']:.4f}",
+                r["unit"],
+                f"{r['cache_hit_rate'] * 100:.1f}%",
+                r["elapsed_seconds"] if r["elapsed_seconds"] is not None else "",
+            ]
+            for r in runs
+        ]
+        print(format_table(headers, rows) if fmt == "table" else format_csv(headers, rows))
     return EXIT_OK
 
 
 def cmd_report(args):
     run_dir = resolve_run_dir(args)
     state = load_json(run_dir / "run.json")
-    if args.json:
-        print(json.dumps(state, ensure_ascii=False, indent=2))
-    else:
+    pricing_override = load_pricing_override(getattr(args, "pricing", None))
+    summ = summarize_run_usage(state, pricing_cfg=pricing_override)
+    fmt = "json" if getattr(args, "json", False) else (getattr(args, "format", "json") or "json")
+
+    if getattr(args, "json", False):
+        out = dict(state)
+        out["usage_summary"] = summ
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return EXIT_OK
+
+    if fmt == "json":
         print(json.dumps({
             "run_id": state.get("run_id"),
+            "task_id": state.get("task_id"),
             "status": state.get("status"),
             "reason": state.get("reason"),
             "model": state.get("model"),
+            "review_model": state.get("review_model"),
             "attempts": len(state.get("attempts") or []),
+            "reviews": len(state.get("reviews") or []),
             "usage_totals": state.get("usage_totals"),
+            "usage_summary": summ,
             "elapsed_seconds": state.get("elapsed_seconds"),
             "pr": state.get("pr"),
             "tests_summary": state.get("tests_summary"),
             "review_summary": state.get("review_summary"),
             "run_dir": str(run_dir),
         }, ensure_ascii=False, indent=2))
+        return EXIT_OK
+
+    call_headers = ["phase", "step", "model", "effort", "mode", "status", "tokens", "cached%", "credits", "duration_s"]
+    call_rows = []
+    default_impl_effort = ((state.get("config") or {}).get("model") or {}).get("reasoning_effort") or "high"
+    default_rev_effort = ((state.get("config") or {}).get("review") or {}).get("reasoning_effort") or default_impl_effort
+    for att in state.get("attempts") or []:
+        u = att.get("usage") or {}
+        m = att.get("model") or state.get("model") or ""
+        e = att.get("reasoning_effort") or default_impl_effort
+        c = calculate_cost(u, m, e, pricing_override if pricing_override is not None else ((state.get("config") or {}).get("pricing") or {}))
+        call_rows.append([
+            "impl",
+            f"a{att.get('attempt')}",
+            m,
+            e,
+            att.get("mode", "new"),
+            att.get("status", ""),
+            usage_total(u),
+            f"{cache_hit_rate(u) * 100:.1f}%",
+            f"{c['credits']:.4f}",
+            att.get("duration_seconds", ""),
+        ])
+    for rev in state.get("reviews") or []:
+        u = rev.get("usage") or {}
+        m = rev.get("model") or state.get("review_model") or state.get("model") or ""
+        e = rev.get("reasoning_effort") or default_rev_effort
+        c = calculate_cost(u, m, e, pricing_override if pricing_override is not None else ((state.get("config") or {}).get("pricing") or {}))
+        call_rows.append([
+            "review",
+            f"a{rev.get('attempt')}-r{rev.get('review_attempt')}",
+            m,
+            e,
+            "new",
+            rev.get("verdict") or ("invalid" if not rev.get("valid") else ""),
+            usage_total(u),
+            f"{cache_hit_rate(u) * 100:.1f}%",
+            f"{c['credits']:.4f}",
+            rev.get("duration_seconds", ""),
+        ])
+
+    if fmt == "csv":
+        print(format_csv(call_headers, call_rows))
+        return EXIT_OK
+
+    print(f"Run: {state.get('run_id')}  Task: {state.get('task_id')}  Status: {state.get('status')}")
+    print(
+        f"Total: {summ['total_tokens']} tokens | {summ['total_credits']:.4f} {summ['unit']} "
+        f"(impl={summ['impl_credits']:.4f}, review={summ['review_credits']:.4f}, "
+        f"cache_hit={summ['cache_hit_rate'] * 100:.1f}%, cache_saved={summ['cache_saved_credits']:.4f}, "
+        f"wasted_retry={summ['wasted_retry_tokens']} tok)"
+    )
+    if call_rows:
+        print("")
+        print(format_table(call_headers, call_rows))
+    return EXIT_OK
+
+
+def cmd_compare(args):
+    pricing_override = load_pricing_override(args.pricing)
+    base_entries = discover_runs(args.baseline)
+    cand_entries = discover_runs(args.candidate)
+    if not base_entries:
+        raise HarnessError("no_baseline_runs", "no run.json found in --baseline paths", EXIT_PREFLIGHT)
+    if not cand_entries:
+        raise HarnessError("no_candidate_runs", "no run.json found in --candidate paths", EXIT_PREFLIGHT)
+
+    result = compare_run_sets(
+        base_entries,
+        cand_entries,
+        pricing_cfg=pricing_override,
+        baseline_label=args.baseline_label,
+        candidate_label=args.candidate_label,
+    )
+    fmt = args.format or "table"
+    if fmt == "json":
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return EXIT_OK
+
+    def fmt_pct(val):
+        return "n/a" if val is None else f"{val:+.2f}%"
+
+    def fmt_num(val, digits=4):
+        return "n/a" if val is None else f"{val:.{digits}f}"
+
+    b = result["baseline"]
+    c = result["candidate"]
+    d = result["delta"]
+    unit = result["unit"]
+    summary_headers = ["metric", result["baseline_label"], result["candidate_label"], "savings / delta"]
+    summary_rows = [
+        ["runs (success)", f"{b['runs']} ({b['successes']})", f"{c['runs']} ({c['successes']})", f"{d['success_rate_pp']:+.2f} pp"],
+        ["success_rate", f"{b['success_rate'] * 100:.1f}%", f"{c['success_rate'] * 100:.1f}%", "OK" if d["quality_preserved"] else "REGRESSED"],
+        ["avg_tokens/run", f"{b['avg_tokens_per_run']:.1f}", f"{c['avg_tokens_per_run']:.1f}", fmt_pct(d["avg_tokens_saved_pct"])],
+        ["tokens/success", fmt_num(b["tokens_per_success"], 1), fmt_num(c["tokens_per_success"], 1), fmt_pct(d["tokens_per_success_saved_pct"])],
+        [f"avg_{unit}/run", fmt_num(b["avg_credits_per_run"]), fmt_num(c["avg_credits_per_run"]), fmt_pct(d["avg_credits_saved_pct"])],
+        [f"{unit}/success", fmt_num(b["credits_per_success"]), fmt_num(c["credits_per_success"]), fmt_pct(d["credits_per_success_saved_pct"])],
+        [f"impl_{unit}", fmt_num(b["impl_credits"]), fmt_num(c["impl_credits"]), fmt_pct(d["impl_credits_saved_pct"])],
+        [f"review_{unit}", fmt_num(b["review_credits"]), fmt_num(c["review_credits"]), fmt_pct(d["review_credits_saved_pct"])],
+        ["cache_hit_rate", f"{b['cache_hit_rate'] * 100:.1f}%", f"{c['cache_hit_rate'] * 100:.1f}%", f"{d['cache_hit_rate_pp']:+.2f} pp"],
+        ["wasted_retry_tokens", str(b["wasted_retry_tokens"]), str(c["wasted_retry_tokens"]), str(c["wasted_retry_tokens"] - b["wasted_retry_tokens"])],
+        ["avg_attempts", f"{b['avg_attempts']:.2f}", f"{c['avg_attempts']:.2f}", f"{c['avg_attempts'] - b['avg_attempts']:+.2f}"],
+    ]
+    if fmt == "csv":
+        print(format_csv(summary_headers, summary_rows))
+        return EXIT_OK
+
+    print(format_table(summary_headers, summary_rows))
+    if result["paired_tasks"]:
+        print("")
+        p_headers = ["task_id", "base_status", "cand_status", "base_tok", "cand_tok", "tok_saved", f"base_{unit}", f"cand_{unit}", f"{unit}_saved"]
+        p_rows = [
+            [
+                row["task_id"],
+                row["baseline_status"] or "",
+                row["candidate_status"] or "",
+                row["baseline_tokens"],
+                row["candidate_tokens"],
+                fmt_pct(row["token_savings_pct"]),
+                f"{row['baseline_credits']:.4f}",
+                f"{row['candidate_credits']:.4f}",
+                fmt_pct(row["credit_savings_pct"]),
+            ]
+            for row in result["paired_tasks"]
+        ]
+        print(format_table(p_headers, p_rows))
     return EXIT_OK
 
 
@@ -2378,6 +3217,8 @@ def cmd_batch(args):
             cmd += ["--acceptance-text", str(job["acceptance"])]
         if job.get("model"):
             cmd += ["--model", str(job["model"])]
+        if job.get("effort"):
+            cmd += ["--effort", str(job["effort"])]
         if job.get("no_pr"):
             cmd += ["--no-pr"]
         proc = subprocess.Popen(
@@ -2402,7 +3243,25 @@ def cmd_batch(args):
                 if code is None:
                     still.append(item)
                     continue
-                results[item["index"]] = {"job_id": item["job"].get("id"), "exit_code": code, "dir": str(item["job_dir"])}
+                job_entry = {"job_id": item["job"].get("id"), "exit_code": code, "dir": str(item["job_dir"])}
+                stdout_log = item["job_dir"] / "stdout.log"
+                if stdout_log.is_file():
+                    payload = parse_json_text(stdout_log.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(payload, dict) and payload.get("run_dir"):
+                        job_entry["run_dir"] = payload["run_dir"]
+                        state_path = Path(payload["run_dir"]) / "run.json"
+                        if state_path.is_file():
+                            try:
+                                st = load_json(state_path)
+                                sm = summarize_run_usage(st)
+                                job_entry["status"] = st.get("status")
+                                job_entry["total_tokens"] = sm["total_tokens"]
+                                job_entry["credits"] = sm["total_credits"]
+                                job_entry["unit"] = sm["unit"]
+                                job_entry["cache_hit_rate"] = sm["cache_hit_rate"]
+                            except Exception:
+                                pass
+                results[item["index"]] = job_entry
                 logger.event("job.finished", index=item["index"], job_id=item["job"].get("id"), exit_code=code)
             procs = still
     except Cancelled:
@@ -2415,13 +3274,16 @@ def cmd_batch(args):
             except subprocess.TimeoutExpired:
                 _killpg(item["proc"], signal.SIGKILL)
     finally:
+        run_entries = discover_runs([batch_dir])
+        agg = aggregate_runs(run_entries) if run_entries else None
         summary = {
             "batch_id": batch_id,
             "cancelled": cancelled,
             "results": [results.get(i) for i in range(len(jobs))],
+            "aggregate": {k: v for k, v in agg.items() if k != "per_task"} if agg else None,
         }
         write_json(batch_dir / "batch.json", summary)
-        logger.event("batch.finished", cancelled=cancelled, results=summary["results"])
+        logger.event("batch.finished", cancelled=cancelled, results=summary["results"], aggregate=summary["aggregate"])
         logger.close()
     if cancelled:
         return EXIT_CANCELLED
@@ -2459,6 +3321,10 @@ def build_parser():
     run.add_argument("--issue", type=int, default=None, help="fetch a GitHub issue with `gh issue view` as the task")
     run.add_argument("--out", default=None, help="run directory (default: runs root/<timestamp>-<uuid>)")
     run.add_argument("--model", default=None, help="explicit model slug (validated)")
+    run.add_argument("--effort", default=None, help="override model.reasoning_effort (e.g. low, medium, high, xhigh)")
+    run.add_argument("--review-model", default=None, help="override review.model slug (validated)")
+    run.add_argument("--review-effort", default=None, help="override review.reasoning_effort")
+    run.add_argument("--reuse-session-on-retry", action="store_true", help="reuse impl thread on retries within the same run")
     run.add_argument("--no-pr", action="store_true", help="disable PR creation for this run")
     run.add_argument("--test-cmd", default=None, help="override tests.cmd (shell string)")
     run.add_argument("--dry-run", action="store_true", help="preflight and plan only")
@@ -2471,16 +3337,29 @@ def build_parser():
     resume.add_argument("--message", required=True, help="follow-up message to send to the implementation session")
     resume.set_defaults(func=cmd_resume)
 
-    list_ = sub.add_parser("list", help="list runs")
+    list_ = sub.add_parser("list", help="list runs with usage and credit summary")
     list_.add_argument("--runs-root", default="~/codex-harness/runs")
+    list_.add_argument("--format", choices=["json", "table", "csv"], default="json")
+    list_.add_argument("--pricing", default=None, help="override pricing JSON file for credit estimation")
     list_.set_defaults(func=cmd_list)
 
-    report = sub.add_parser("report", help="show a run summary")
+    report = sub.add_parser("report", help="show a run summary with token and credit breakdown")
     report.add_argument("--run-dir", default=None)
     report.add_argument("--run-id", default=None)
     report.add_argument("--runs-root", default=None)
-    report.add_argument("--json", action="store_true")
+    report.add_argument("--format", choices=["json", "table", "csv"], default="json")
+    report.add_argument("--pricing", default=None, help="override pricing JSON file for credit estimation")
+    report.add_argument("--json", action="store_true", help="dump full run.json with usage_summary")
     report.set_defaults(func=cmd_report)
+
+    compare = sub.add_parser("compare", help="objectively compare baseline vs candidate runs/batches")
+    compare.add_argument("--baseline", nargs="+", required=True, help="baseline run dir(s), batch dir(s), or runs_root(s)")
+    compare.add_argument("--candidate", nargs="+", required=True, help="candidate run dir(s), batch dir(s), or runs_root(s)")
+    compare.add_argument("--baseline-label", default="baseline")
+    compare.add_argument("--candidate-label", default="candidate")
+    compare.add_argument("--pricing", default=None, help="shared pricing JSON file to score both sides equally")
+    compare.add_argument("--format", choices=["table", "json", "csv"], default="table")
+    compare.set_defaults(func=cmd_compare)
 
     batch = sub.add_parser("batch", help="run multiple tasks in parallel worktrees")
     batch.add_argument("--profile", required=True)

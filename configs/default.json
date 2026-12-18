@@ -23,8 +23,32 @@
     "max_cached_input_tokens": null,
     "max_output_tokens": null,
     "max_reasoning_tokens": null,
+    "max_credits": null,
     "max_rate_limit_retries": 3,
     "review_retries": 1
+  },
+  "routing": {
+    "impl_tiers": [],
+    "review_tiers": [],
+    "reuse_session_on_retry": false,
+    "reuse_session_same_model_only": true
+  },
+  "pricing": {
+    "unit": "credits",
+    "default_rates_per_1m": {
+      "input": 1.0,
+      "cached_input": 0.1,
+      "cache_write_input": 1.25,
+      "output": 4.0,
+      "reasoning_output": 0.0
+    },
+    "effort_multipliers": {
+      "low": 0.85,
+      "medium": 1.0,
+      "high": 1.15,
+      "xhigh": 1.35
+    },
+    "models": {}
   },
   "git": {
     "base_branch": "main",
